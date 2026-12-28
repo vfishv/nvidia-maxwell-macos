@@ -62,7 +62,7 @@
    - 扩展 `build/legacy/gen_era_headers.py` 以支持 macOS 12 (`NM_ERA=1200`) 的独立 `IOAccelLegacy*` 类继承链、`eLockType`/`eIOAccelSurfaceShapeBits` 强类型枚举及 `IOGraphicsAccelerator2::resourceTypeForIOSurface()` 返回值修正。
    - 在 `NVAccel` (`nvrm-accel.cpp` / `nvaccel_stubs.h`) 中打通 387 `NVDA` DisplayPipe 桥接：激活 `fLegacyNvda` + `gNvScanout` + `gNvIop`、从 BAR1 导出扫描输出内存使 `pipe->isActive()` 就绪、`NVTask` 16-slot legacy GPUVA 回退、`NVMemoryMap` 透传、以及 `resourceTypeForIOSurface()` 返回 SysMem (`0x80`) 以确保 `performTransaction()` 稳定向 BAR1 提交帧缓冲并保留原生硬件光标。
 3. **[`patches/nvmtl-macos12.patch`](patches/nvmtl-macos12.patch)**（作用于 `nvidia-macos-driver`）
-   - 提供 `plugin/sdk13_metal_compat.h`，为 macOS 12 / SDK 13.1 环境屏蔽 macOS 15/26 专有的 Metal 4 与 MetalFX/DLSS 符号，将 `featureProfile` 按系统版本动态回落至 macOS 12 兼容档位，并对可选的 NVDEC dylib 增加存在性探测以消除无效日志。
+   - 提供 `plugin/sdk13_metal_compat.h`，为 macOS 12 / SDK 13.1 环境屏蔽 macOS 15/26 专有的 Metal 4 与 MetalFX/DLSS 符号，将 `featureProfile` 按系统版本动态回落至 macOS 12 兼容档位，对可选 NVDEC dylib 增加存在性探测，并补充 `MTLHeap` 放置式 MSAA 颜色/深度纹理支持（`nvmtl_vk_image_create_ms_placed`、`nvmtl_vk_depth_create_full_placed`、`nvmtl_vk_image_size_align_ms`），已通过 Godot 4 / MoltenVK 8x MSAA 实测。
 4. **[`patches/nvk-maxwell.patch`](patches/nvk-maxwell.patch)**（作用于 Mesa `26.3.0-rc3` + 上游 `REL=3.1` + `nvk-legacy-rm`）
    - 修复 Maxwell (SM 5.0/5.2) 在 NAK 与 NVK 中的关键硬件差异：禁用仅限 Turing+ (SM 73+) 的 predicated `OpLd`、按架构区分 128 KiB（Maxwell）与 64 KiB（Pascal+）大页及 Arena 对齐、补充 Kepler/Maxwell/Pascal MMU PTE kind 映射、兼容 387 RM 132 字节设备名结构与显式对象句柄分配、并在默认静默模式下收敛诊断 stderr 输出（可通过 `NVK_VERBOSE=1` 开启）。
 
