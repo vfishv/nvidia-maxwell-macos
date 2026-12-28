@@ -1,5 +1,5 @@
 diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
-index 14d40f0..0b3a968 100644
+index 14d40f0..d032464 100644
 --- a/plugin/NVMTLDevice.m
 +++ b/plugin/NVMTLDevice.m
 @@ -234,6 +234,7 @@ static void nvmtl_alloc_failed(const char *what) {
@@ -26,6 +26,19 @@ index 14d40f0..0b3a968 100644
          void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
          if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
          void *fac = dlsym(h, "NVDecHEVC_CreateInstance");
+@@ -3062,9 +3065,10 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
+     int depth = d && nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0;
+     if (!d || (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
+     uint32_t mtl_type = (uint32_t)d.textureType;
++    uint32_t samples = (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) ? (uint32_t)d.sampleCount : 1u;
+     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+-    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
+-                                  (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
++    if (nvmtl_vk_image_size_align_ms((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, samples, depth,
++                                     (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4) * samples; al = 256; }
+     MTLSizeAndAlign r = { sz, al }; return r;
+ }
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
 diff --git a/plugin/NVMTLDevice_contract.m b/plugin/NVMTLDevice_contract.m
 index 1785842..e2ea643 100644
 --- a/plugin/NVMTLDevice_contract.m
@@ -1483,6 +1496,232 @@ index f1acc56..1cfa4b2 100644
 +@property (readonly) NSUInteger allocatedSize;
 +@property (readonly) id reflection;
 +@end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 63cf46c..2140dcb 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -5771,17 +5771,27 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
+     t->_usage = d.usage;
+     uint32_t dvk = 0, dasp = 0;
+     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0) {
+-        if (nvmtl_vk_depth_create_ex_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, &_hm, off, &t->_i)) { nvlog("heap depth texture FAILED (format %lu offset %lu)", (unsigned long)d.pixelFormat, (unsigned long)off); return nil; }
++        const uint32_t dtt = (uint32_t)d.textureType;
++        const uint32_t dms = (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) ? (uint32_t)d.sampleCount : 1u;
++        const uint32_t dlayers = nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u);
++        const uint32_t dmips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
++        if (nvmtl_vk_depth_create_full_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt, dlayers, dmips, &_hm, off, &t->_i)) {
++            nvlog("heap depth texture FAILED (format %lu type %u samples %u offset %lu)", (unsigned long)d.pixelFormat, dtt, dms, (unsigned long)off); return nil; }
+         t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off;
+         nvmtl_heap_register(self, t);
+-        nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off, (__bridge void *)t);
++        nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH type %u ms %u offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, dtt, dms, (unsigned long)off, (__bridge void *)t);
+         return t;
+     }
+     uint32_t vkf = 0, bpp = 0; int a8 = 0;
+     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
+     const BOOL rbSwapPl = nvmtl_bgr10_storage_remap(d, &vkf);
+     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+-    if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
++    if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
++        if (d.mipmapLevelCount > 1 || d.depth != 1) { nvlog("heap newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
++        if (nvmtl_vk_image_create_ms_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount,
++                                            (uint32_t)d.textureType, (uint32_t)d.arrayLength, &_hm, off, &t->_i)) {
++            nvlog("heap newTextureWithDescriptor: %lux%lu ms(%lu) offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.sampleCount, (unsigned long)off); return nil; }
++    } else if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
+                                             (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &_hm, off, &t->_i)) {
+         nvlog("heap newTextureWithDescriptor: %lux%lu offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off); return nil; }
+     t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage == 1; t->_rbSwap = rbSwapPl; t->_heap = self; t->_heapOffset = off;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index e783b4f..c076378 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -11472,21 +11472,52 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
+ 
+     return 0;
+ }
+-static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
+-int nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out)
++static int nvmtl_vk_image_create_ms_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out)
++{
++    if (!w || !h || !layers || (mtl_type != 4 && mtl_type != 8) || (mtl_type == 4 && layers != 1)) {
++        nvlog("image_create: placed ms textureType %u with %u layer(s) is not carried", mtl_type, layers); return -1; }
++    if (samples != 2 && samples != 4 && samples != 8) { nvlog("image_create: placed sampleCount %u is not carried (2, 4, 8)", samples); return -1; }
++    if (nvmtl_vk_init() || !heap || !heap->mem) return -1;
++    memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4;
++    out->mtl_type = mtl_type; out->layers = layers; out->samples = samples;
++    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, (VkFormat)vkfmt, { w, h, 1 }, 1, layers,
++        (VkSampleCountFlagBits)samples, VK_IMAGE_TILING_OPTIMAL,
++        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
++    nvmtl_vk_image_mutable(&ici, out);
++    VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed ms)");
++    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
++    if (placed_ok(&mr, heap, offset, "placed ms image")) { pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
++    VKCK(pvkBindImageMemory(g_dev, out->img, (VkDeviceMemory)heap->mem, offset), "vkBindImageMemory(placed ms)");
++    out->mem = heap->mem; out->placed = 1; out->alloc = 0; out->hz_off = offset; out->hz_len = mr.size;
++    VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img,
++        mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
++        { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
++    VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(placed ms)");
++    nvlog("image_create: placed %ux%u %u-sample colour target at offset %zu", w, h, samples, offset);
++    return 0;
++}
++int nvmtl_vk_image_create_ms_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out)
+ {
+     nvk_image pending = {0};
+-    int result = nvmtl_vk_depth_create_ex_placed_lifetime_body(w, h, vkfmt, aspect, heap, offset, &pending);
++    int result = nvmtl_vk_image_create_ms_placed_lifetime_body(w, h, vkfmt, bpp, samples, mtl_type, layers, heap, offset, &pending);
+     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
+     else { nvmtl_commit_image(&pending); *out = pending; }
+     return result;
+ }
+-static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out)
++static int nvmtl_vk_depth_create_full_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out)
+ {
+     if (nvmtl_vk_init() || !heap || !heap->mem) return -1;
+-    memset(out, 0, sizeof *out); out->w = w; out->h = h; out->fmt = vkfmt; out->bpp = 4; out->mtl_type = 2; out->layers = 1;
+-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D,
+-        (VkFormat)vkfmt, { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
++    if (!layers) layers = 1;
++    if (!mips) mips = 1;
++    if (mtl_type == 5 && layers != 6) layers = 6;
++    const int cube = mtl_type == 5 || mtl_type == 6;
++    memset(out, 0, sizeof *out); out->w = w; out->h = h; out->fmt = vkfmt; out->samples = samples > 1 ? samples : 1;
++    out->bpp = vkfmt == VK_FORMAT_D16_UNORM ? 2 : vkfmt == VK_FORMAT_S8_UINT ? 1 : 4;
++    out->mtl_type = mtl_type == 3 || cube || mtl_type == 8 ? mtl_type : (samples > 1 ? 4 : 2);
++    out->layers = layers; out->mips = out->samples > 1 ? 1 : mips;
++    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, VK_IMAGE_TYPE_2D,
++        (VkFormat)vkfmt, { w, h, 1 }, out->mips, layers, (VkSampleCountFlagBits)out->samples, VK_IMAGE_TILING_OPTIMAL,
+         NVMTL_DEPTH_USAGE, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed depth)");
+     out->usage = (uint32_t)ici.usage;
+@@ -11494,11 +11525,25 @@ static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h,
+     if (placed_ok(&mr, heap, offset, "placed depth image")) { pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
+     VKCK(pvkBindImageMemory(g_dev, out->img, (VkDeviceMemory)heap->mem, offset), "vkBindImageMemory(placed depth)");
+     out->mem = heap->mem; out->placed = 1; out->alloc = 0; out->hz_off = offset; out->hz_len = mr.size;
+-    VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, VK_IMAGE_VIEW_TYPE_2D,
+-        (VkFormat)vkfmt, { 0 }, { (VkImageAspectFlags)aspect, 0, 1, 0, 1 } };
++    VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
++                       : out->mtl_type == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
++    VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, vt,
++        (VkFormat)vkfmt, { 0 }, { (VkImageAspectFlags)aspect, 0, out->mips, 0, layers } };
+     VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(placed depth)");
+     return 0;
+ }
++int nvmtl_vk_depth_create_full_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out)
++{
++    nvk_image pending = {0};
++    int result = nvmtl_vk_depth_create_full_placed_lifetime_body(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, heap, offset, &pending);
++    if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
++    else { nvmtl_commit_image(&pending); *out = pending; }
++    return result;
++}
++int nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out)
++{
++    return nvmtl_vk_depth_create_full_placed(w, h, vkfmt, aspect, 1, 2, 1, 1, heap, offset, out);
++}
+ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
+ {
+     if (nvmtl_vk_init()) return -1;
+@@ -11509,17 +11554,20 @@ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
+     *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
+     return 0;
+ }
+-static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
++static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+ {
+     if (nvmtl_vk_init()) return -1;
+     if (!mips) mips = 1;
+     if (!layers) layers = 1;
++    const uint32_t sc = (samples == 2 || samples == 4 || samples == 8) ? samples : 1u;
++    if (sc > 1) mips = 1;
+     uint32_t qbw = 1, qbh = 1, qbb = 0; int compressed = nvmtl_vk_format_block(vkfmt, &qbw, &qbh, &qbb);
+-    const int wantStorage = storage;
+-    storage = storage && !depth_attachment && !compressed && nvmtl_vk_format_is_storage(vkfmt);
+-    const int viewStorage = !depth_attachment && nvmtl_storage_view_needed(vkfmt, wantStorage, storage, 0, compressed);
+-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (!depth_attachment && (mtl_type == 5 || mtl_type == 6)) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, (!depth_attachment && mtl_type == 7) ? VK_IMAGE_TYPE_3D : (!depth_attachment && mtl_type < 2) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
+-        (VkFormat)vkfmt, { w, h, (!depth_attachment && mtl_type == 7) ? layers : 1 }, depth_attachment ? 1 : mips, (depth_attachment || mtl_type == 7) ? 1 : layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
++    const int wantStorage = storage && sc == 1;
++    storage = wantStorage && !depth_attachment && !compressed && nvmtl_vk_format_is_storage(vkfmt);
++    const int viewStorage = (sc == 1) && !depth_attachment && nvmtl_storage_view_needed(vkfmt, wantStorage, storage, 0, compressed);
++    const int is_cube = (sc == 1) && (mtl_type == 5 || mtl_type == 6);
++    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, (!depth_attachment && sc == 1 && mtl_type == 7) ? VK_IMAGE_TYPE_3D : (!depth_attachment && sc == 1 && mtl_type < 2) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
++        (VkFormat)vkfmt, { w, h, (!depth_attachment && sc == 1 && mtl_type == 7) ? layers : 1 }, mips, (!depth_attachment && sc == 1 && mtl_type == 7) ? 1 : layers, (VkSampleCountFlagBits)sc, VK_IMAGE_TILING_OPTIMAL,
+         depth_attachment ? NVMTL_DEPTH_USAGE
+                          : ((compressed ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                             VK_IMAGE_USAGE_SAMPLED_BIT | ((storage || viewStorage) ? VK_IMAGE_USAGE_STORAGE_BIT : 0)),
+@@ -11527,9 +11575,9 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
+     VkImage im = VK_NULL_HANDLE;
+     if (!depth_attachment) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+     if (viewStorage) ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+-    if (!depth_attachment && nvmtl_vk_cube_compat(mtl_type, w, h, layers))
++    if (!depth_attachment && sc == 1 && nvmtl_vk_cube_compat(mtl_type, w, h, layers))
+         ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+-    if (!depth_attachment && ici.imageType == VK_IMAGE_TYPE_3D && (ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
++    if (!depth_attachment && sc == 1 && ici.imageType == VK_IMAGE_TYPE_3D && (ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+         && nvmtl_vk_3d_slice_ok(ici.format, ici.usage))
+         ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+     VKCK(nvmtl_typed_CreateImage(g_dev, &ici, NULL, &im), "vkCreateImage(size query)");
+@@ -11540,7 +11588,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
+ 
+ typedef struct {
+     VkDevice dev;
+-    uint32_t key[8];
++    uint32_t key[9];
+     size_t size, align;
+     int valid;
+ } nvmtl_sizequery_entry;
+@@ -11548,10 +11596,11 @@ static nvmtl_sizequery_entry nvmtl_sizequeries[256];
+ static unsigned nvmtl_sizequery_next;
+ static pthread_mutex_t nvmtl_sizequery_lock = PTHREAD_MUTEX_INITIALIZER;
+ static _Atomic unsigned long g_sq_hit, g_sq_miss;
+-int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
++int nvmtl_vk_image_size_align_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+ {
+     if (nvmtl_vk_init()) return -1;
+-    const uint32_t key[8] = {w, h, vkfmt, mips, mtl_type, layers,
++    const uint32_t sc = (samples == 2 || samples == 4 || samples == 8) ? samples : 1u;
++    const uint32_t key[9] = {w, h, vkfmt, mips, mtl_type, layers, sc,
+                             (uint32_t)depth_attachment, (uint32_t)storage};
+     const char *disable = getenv("NVMTL_NO_SIZEQUERY_CACHE");
+     const int enabled = !(disable && disable[0] && disable[0] != '0');
+@@ -11570,7 +11619,7 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
+         pthread_mutex_unlock(&nvmtl_sizequery_lock);
+     }
+     const int rc = nvmtl_vk_image_size_align_uncached(w, h, vkfmt, mips, mtl_type,
+-                      layers, depth_attachment, storage, out_size, out_align);
++                      layers, sc, depth_attachment, storage, out_size, out_align);
+     unsigned long mn = ++g_sq_miss;
+     if (!(mn & (mn - 1))) nvlog("sizequery: %s %ux%u fmt %u rc %d [%lu hit, %lu miss]", enabled ? "miss" : "OFF", w, h, vkfmt, rc, (unsigned long)g_sq_hit, mn);
+     if (!rc && enabled) {
+@@ -11582,6 +11631,10 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
+     }
+     return rc;
+ }
++int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
++{
++    return nvmtl_vk_image_size_align_ms(w, h, vkfmt, mips, mtl_type, layers, 1, depth_attachment, storage, out_size, out_align);
++}
+ 
+ /* Texture-to-texture copy with a depth range. A 3D image keeps its depth in ->layers; a Metal copy into or out of a 3D texture names
+    the plane with origin.z and the plane count with size.depth (slice must be 0). WAS: z and depth were dropped, so every plane of a
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 3de8384..644bc71 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -539,9 +539,12 @@ int  nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt,
+                                         const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out);
+ int  nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len);
+ int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
++int  nvmtl_vk_image_create_ms_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
+ int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
++int  nvmtl_vk_depth_create_full_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out);
+ int  nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align);
+ int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
++int  nvmtl_vk_image_size_align_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
+ int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
+                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);
+ int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 diff --git a/plugin/sdk13_metal_compat.h b/plugin/sdk13_metal_compat.h
 new file mode 100644
 index 0000000..ed2e9ff
