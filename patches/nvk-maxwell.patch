@@ -1,0 +1,728 @@
+diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+index 40d7fb8..6022760 100644
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2905,8 +2905,9 @@ nak_postprocess_nir(nir_shader *nir,
+    vectorize_opts.robust_modes = robust2_modes;
+    OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
+ 
+-   /* speed267: after the vectorizer, so a hoisted b32 pair is already one b64 when it becomes predicated */
+-   if (!raw_pressure && OPT(nir, nak_cg_predload)) {
++   /* speed267: after the vectorizer, so a hoisted b32 pair is already one b64 when it becomes predicated.
++    * Hardware predicated OpLd (LDG with non-PT self.pred) requires Turing+ (SM 73+); SM 50/52 asserts self.pred.is_true(). */
++   if (!raw_pressure && nak->sm >= 73 && OPT(nir, nak_cg_predload)) {
+       nak_optimize_nir(nir, nak);
+       if (OPT(nir, nak_cg_punroll))
+          nak_optimize_nir(nir, nak);
+diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool.c
+index 2b8498a..720828a 100644
+--- a/src/nouveau/vulkan/nvk_cmd_pool.c
++++ b/src/nouveau/vulkan/nvk_cmd_pool.c
+@@ -48,8 +48,9 @@ nvk_cmr_load(void)
+    nvk_cmr.cap = nvk_cmr_knob("NVK_CMDMEM_RECYCLE", 0, 256);
+    nvk_cmr.live_max = nvk_cmr_knob("NVK_CMDMEM_LIVE_MAX", 512, 768);
+    nvk_cmr_census_every = nvk_cmr_knob("NVK_CMDMEM_CENSUS", 4096, 1u << 30);
+-   fprintf(stderr, "nvk: command-pool chunk recycler %s (NVK_CMDMEM_RECYCLE=%u, NVK_CMDMEM_LIVE_MAX=%u)\n",
+-           nvk_cmr.cap ? "ON" : "off", nvk_cmr.cap, nvk_cmr.live_max);
++   if (getenv("NVK_VERBOSE"))
++      fprintf(stderr, "nvk: command-pool chunk recycler %s (NVK_CMDMEM_RECYCLE=%u, NVK_CMDMEM_LIVE_MAX=%u)\n",
++              nvk_cmr.cap ? "ON" : "off", nvk_cmr.cap, nvk_cmr.live_max);
+ }
+ 
+ static void
+@@ -121,9 +122,10 @@ nvk_slab_load(void)
+    nvk_slabs.keep_min = nvk_cmr_knob("NVK_CMDMEM_SLAB_KEEP", 1, 64);
+    if (nvk_slabs.keep_min > nvk_slabs.spare) nvk_slabs.keep_min = nvk_slabs.spare;
+    nvk_slabs.idle_ms = nvk_cmr_knob("NVK_CMDMEM_SLAB_IDLE_MS", 5000, 3600000);
+-   fprintf(stderr, "nvk: command-pool chunks %s (NVK_CMDMEM_SLAB_KB=%u, %u chunks per slab, spare %u, keep %u, idle %llu ms)\n",
+-           kb ? "carved from shared slabs" : "one allocation each", kb, kb ? kb / (NVK_CMD_MEM_SIZE / 1024) : 1,
+-           nvk_slabs.spare, nvk_slabs.keep_min, (unsigned long long)nvk_slabs.idle_ms);
++   if (getenv("NVK_VERBOSE"))
++      fprintf(stderr, "nvk: command-pool chunks %s (NVK_CMDMEM_SLAB_KB=%u, %u chunks per slab, spare %u, keep %u, idle %llu ms)\n",
++              kb ? "carved from shared slabs" : "one allocation each", kb, kb ? kb / (NVK_CMD_MEM_SIZE / 1024) : 1,
++              nvk_slabs.spare, nvk_slabs.keep_min, (unsigned long long)nvk_slabs.idle_ms);
+ }
+ static pthread_once_t nvk_slab_once = PTHREAD_ONCE_INIT;
+ static bool
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index b8f3d5d..5e18a49 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -24,6 +24,7 @@
+ #include "clb097.h"
+ #include "clb197.h"
+ #include "clc197.h"
++#include "clc097.h"
+ #include "clc597.h"
+ #include "clcd97.h"
+ #include "clce97.h"
+@@ -1288,8 +1289,10 @@ nvk_image_init(struct nvk_device *dev,
+        * sized on 64 KB, as NVIDIA's driver does (NV610-MAP.md:249-255). Metal's heapTextureSizeAndAlign reads this,
+        * so an MTLHeap placement can never land where a big page cannot map (NMS: +1277952 -> NV_STATUS 0x1f).
+        * 26.3: upstream moved plane alignment here; our bind_align_B is the 4 KB page, so the rule must stay. */
+-      if (image->planes[plane].nil.pte_kind && !sparse_bound)
+-         plane_align_B = MAX2(plane_align_B, 64u * 1024u);
++      if (image->planes[plane].nil.pte_kind && !sparse_bound) {
++         const uint32_t big_B = (pdev->info.cls_eng3d < PASCAL_A) ? (128u * 1024u) : (64u * 1024u);
++         plane_align_B = MAX2(plane_align_B, big_B);
++      }
+       image->planes[plane].plane_align_B = plane_align_B;
+       image->image_align_B = MAX2(plane_align_B, image->image_align_B);
+ 
+diff --git a/src/nouveau/vulkan/nvk_mem_arena.c b/src/nouveau/vulkan/nvk_mem_arena.c
+index 58706dc..72bb5c5 100644
+--- a/src/nouveau/vulkan/nvk_mem_arena.c
++++ b/src/nouveau/vulkan/nvk_mem_arena.c
+@@ -33,7 +33,7 @@ nvk_mem_arena_init(struct nvk_device *dev, struct nvk_mem_arena *arena,
+    if (contiguous) {
+       result = nvkmd_dev_alloc_va(dev->nvkmd, &dev->vk.base,
+                                   0 /* va_flags */, 0 /* pte_kind */,
+-                                  max_size_B, 0 /* align_B */,
++                                  max_size_B, NVK_MEM_ARENA_MIN_SIZE /* align_B */,
+                                   0 /* fixed_addr */,
+                                   &arena->contig_va);
+       if (result != VK_SUCCESS)
+diff --git a/src/nouveau/vulkan/nvk_mem_arena.h b/src/nouveau/vulkan/nvk_mem_arena.h
+index d9c8a7f..4977870 100644
+--- a/src/nouveau/vulkan/nvk_mem_arena.h
++++ b/src/nouveau/vulkan/nvk_mem_arena.h
+@@ -13,7 +13,9 @@
+ 
+ struct nvk_device;
+ 
+-#define NVK_MEM_ARENA_MIN_SIZE_LOG2 16
++/* Maxwell big page size is 128 KiB (1 << 17); keeping arena chunks >= 128 KiB ensures
++ * every contiguous arena VA offset (0, 128K, 256K, ...) is big-page aligned on GM10x/GM20x. */
++#define NVK_MEM_ARENA_MIN_SIZE_LOG2 17
+ #define NVK_MEM_ARENA_MAX_SIZE_LOG2 32
+ #define NVK_MEM_ARENA_MIN_SIZE (1ull << NVK_MEM_ARENA_MIN_SIZE_LOG2)
+ #define NVK_MEM_ARENA_MAX_SIZE (1ull << NVK_MEM_ARENA_MAX_SIZE_LOG2)
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c b/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c
+index 82a390c..68356b7 100644
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c
+@@ -39,10 +39,20 @@ static int nvRmIoctl(int fd, NvU32 cmd, void *pParams, NvU32 paramsSize)
+ 
+ NvU32 nvRmApiAlloc(NvRmApi *api, NvU32 hParent, NvU32 *hObject, NvU32 hClass, void *pAllocParams)
+ {
++	NvU32 hNew = *hObject;
++#ifdef __APPLE__
++	if (hNew == 0 && hClass != 0x0041 && hClass != 0x0000 && hClass != 0x0001 && nvrm_xnu_is_legacy()) {
++		/* 387 legacy RM NvRmAlloc() takes hObjectNew by value and does not auto-assign handles when 0. */
++		static uint32_t nextLegacyHandle = 0xbe000001u;
++		hNew = __atomic_fetch_add(&nextLegacyHandle, 1u, __ATOMIC_RELAXED);
++		if (hNew == 0)
++			hNew = __atomic_fetch_add(&nextLegacyHandle, 1u, __ATOMIC_RELAXED);
++	}
++#endif
+ 	NVOS21_PARAMETERS p = {
+ 		.hRoot = api->hClient,
+ 		.hObjectParent = hParent,
+-		.hObjectNew = *hObject,
++		.hObjectNew = hNew,
+ 		.hClass = hClass,
+ 		.pAllocParms = pAllocParams
+ 	};
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+index 5fbd645..12d6abd 100644
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -18,8 +18,12 @@
+ #include "vk_log.h"
+ 
+ #include "util/u_memory.h"
++#include "nv_push_cl906f.h"
++#include "nv_push_clb06f.h"
+ #include "nv_push_clc36f.h"
+ #include "nv_push_clc86f.h" // nvk69: host MEM_OP (same methods C86F..CA6F, NVK pushes them on Hopper+)
++#include "class/clb06f.h"
++#include "class/cl50a0.h" // MAXWELL_CHANNEL_GPFIFO_A
+ 
+ #include "class/cl0002.h" // NV01_CONTEXT_DMA
+ #include "class/clc361.h" // NVC361_NOTIFY_CHANNEL_PENDING
+@@ -71,6 +75,8 @@ static const char *nvmtl_conf_getenv(const char *name)
+ }
+ 
+ 
++#define SUBC_NV906F 0
++#define SUBC_NVB06F 0
+ #define SUBC_NVC36F 0
+ 
+ 
+@@ -304,10 +310,12 @@ nvrm_gsub_fault_info(struct nvkmd_nvrm_exec_ctx *ctx)
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+    NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS fi = { 0 };
+-   int frc = nvRmApiControl(&rm, ctx->hChannel, NV906F_CTRL_CMD_GET_MMU_FAULT_INFO, &fi, sizeof fi);
+-   fprintf(stderr, "nvrm: MMU fault info (rc %d): addr 0x%08x%08x type 0x%x \"%s\" compute shader VA 0x%llx\n", frc,
+-           fi.addrHi, fi.addrLo, fi.faultType, fi.faultString,
+-           (unsigned long long)fi.shaderProgramVA[NV906F_CTRL_MMU_FAULT_SHADER_TYPE_COMPUTE]);
++   const NvU32 fiSz = nvrm_xnu_is_legacy() ? 0x2cu : (NvU32)sizeof(fi);
++   int frc = nvRmApiControl(&rm, ctx->hChannel, NV906F_CTRL_CMD_GET_MMU_FAULT_INFO, &fi, fiSz);
++   KeplerBControlGPFifo *ud = nvrm_userd(ctx);
++   fprintf(stderr, "nvrm: MMU fault info (rc %d): addr 0x%08x%08x type 0x%x \"%.32s\" GPGet=%u GPPut=%u gpFifoVA=%#llx cmdBufVA=%#llx semVA=%#llx\n",
++           frc, fi.addrHi, fi.addrLo, fi.faultType, fi.faultString, ud ? ud->GPGet : 999999, ud ? ud->GPPut : 999999,
++           (unsigned long long)ctx->gpFifo->va->addr, (unsigned long long)ctx->cmdBuf->va->addr, (unsigned long long)ctx->sem->va->addr);
+ }
+ 
+ /* THE FAULT IS THE DEATH SIGNAL, THE CLOCK IS NOT (kept from the synchronous flush): a changed error
+@@ -598,7 +606,7 @@ write_gp_fifo_entry(struct nvkmd_nvrm_exec_ctx *ctx, const struct nvkmd_ctx_exec
+  * on Hopper+ (nvk_cmd_buffer.c, INVALIDATE_MME_DATA).
+  * NVK_L2_TAIL=0 skips it - the stale-read control the coherence oracle must catch. */
+ static void
+-write_l2_sysmem_tail(struct nv_push *push)
++write_l2_sysmem_tail(struct nv_push *push, uint32_t channelClass)
+ {
+    static int tail = -1;
+    if (tail < 0) {
+@@ -610,6 +618,31 @@ write_l2_sysmem_tail(struct nv_push *push)
+    if (!tail)
+       return;
+ 
++   if (channelClass < VOLTA_CHANNEL_GPFIFO_A) {
++      /* Pre-Volta (Kepler/Maxwell/Pascal): SET_REFERENCE forces host WFI + sysmem flush (matching nvk_cmd_buffer.c).
++       * Maxwell B (GM20x) / Pascal use MEM_OP_C/D (MEM_OP_A/B were removed on GM20x); Kepler/GM10x use NV906F MEM_OP_B. */
++      P_IMMD(push, NV906F, SET_REFERENCE, 0);
++      if (channelClass >= MAXWELL_CHANNEL_GPFIFO_A) {
++         if (tail == 1) {
++            P_MTHD(push, NVB06F, MEM_OP_C);
++            P_NVB06F_MEM_OP_C(push, {});
++            P_NVB06F_MEM_OP_D(push, { .operation = OPERATION_L2_FLUSH_DIRTY });
++         }
++         P_MTHD(push, NVB06F, MEM_OP_C);
++         P_NVB06F_MEM_OP_C(push, {});
++         P_NVB06F_MEM_OP_D(push, { .operation = OPERATION_L2_SYSMEM_INVALIDATE });
++         if (tail != 3) {
++            P_MTHD(push, NVB06F, MEM_OP_C);
++            P_NVB06F_MEM_OP_C(push, {});
++            P_NVB06F_MEM_OP_D(push, { .operation = OPERATION_MEMBAR });
++         }
++      } else {
++         P_MTHD(push, NV906F, MEM_OP_B);
++         P_NV906F_MEM_OP_B(push, { .operation = OPERATION_L2_SYSMEM_INVALIDATE });
++      }
++      return;
++   }
++
+    const uint32_t ops[] = {
+       NVC86F_MEM_OP_D_OPERATION_MEMBAR,
+       NVC86F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY,
+@@ -631,8 +664,23 @@ write_l2_sysmem_tail(struct nv_push *push)
+ }
+ 
+ static void
+-write_semaphore_release(struct nv_push *push, uint64_t adrGpu, uint64_t value, bool waitForIdle)
++write_semaphore_release(struct nv_push *push, uint32_t channelClass, uint64_t adrGpu, uint64_t value, bool waitForIdle)
+ {
++   if (channelClass < VOLTA_CHANNEL_GPFIFO_A) {
++      /* Kepler/Maxwell/Pascal GPFIFO host semaphore (32-bit payload, 40-bit VA). */
++      P_MTHD(push, NVB06F, SEMAPHOREA);
++      P_NVB06F_SEMAPHOREA(push, (uint32_t)(adrGpu >> 32));
++      P_NVB06F_SEMAPHOREB(push, (uint32_t)adrGpu >> 2);
++      P_NVB06F_SEMAPHOREC(push, (uint32_t)value);
++      P_NVB06F_SEMAPHORED(push, {
++         .operation = OPERATION_RELEASE,
++         .release_wfi = waitForIdle ? RELEASE_WFI_EN : RELEASE_WFI_DIS,
++         .release_size = RELEASE_SIZE_4BYTE,
++      });
++      P_MTHD(push, NVB06F, NON_STALL_INTERRUPT);
++      P_NVB06F_NON_STALL_INTERRUPT(push, 0);
++      return;
++   }
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+    P_NVC36F_SEM_ADDR_HI(push, (uint32_t)(adrGpu >> 32));
+@@ -649,8 +697,20 @@ write_semaphore_release(struct nv_push *push, uint64_t adrGpu, uint64_t value, b
+ }
+ 
+ static void
+-write_semaphore_acquire(struct nv_push *push, uint64_t adrGpu, uint64_t value)
++write_semaphore_acquire(struct nv_push *push, uint32_t channelClass, uint64_t adrGpu, uint64_t value)
+ {
++   if (channelClass < VOLTA_CHANNEL_GPFIFO_A) {
++      P_MTHD(push, NVB06F, SEMAPHOREA);
++      P_NVB06F_SEMAPHOREA(push, (uint32_t)(adrGpu >> 32));
++      P_NVB06F_SEMAPHOREB(push, (uint32_t)adrGpu >> 2);
++      P_NVB06F_SEMAPHOREC(push, (uint32_t)value);
++      P_NVB06F_SEMAPHORED(push, {
++         .operation = OPERATION_ACQ_GEQ,
++         .acquire_switch = ACQUIRE_SWITCH_ENABLED,
++         .format = FORMAT_UNSIGNED,
++      });
++      return;
++   }
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+    P_NVC36F_SEM_ADDR_HI(push, (uint32_t)(adrGpu >> 32));
+@@ -688,10 +748,12 @@ nvkmd_nvrm_create_exec_ctx_on(struct nvkmd_dev *_dev,
+    ctx->osEvent = -1;
+ 
+    VK_CHECK(nvkmd_dev_alloc_mapped_mem(_dev, log_obj,  0x1000,  0x1000, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,  &ctx->notifier));
+-   VK_CHECK(nvkmd_dev_alloc_mapped_mem(_dev, log_obj, 0x80000, 0x10000, NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_RDWR, &ctx->userD));
++   if (!nvrm_xnu_is_legacy())
++      VK_CHECK(nvkmd_dev_alloc_mapped_mem(_dev, log_obj, 0x80000, 0x10000, NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_RDWR, &ctx->userD));
+    VK_CHECK(nvkmd_dev_alloc_mapped_mem(_dev, log_obj, 0x40000,  0x1000, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,  &ctx->gpFifo));
+    VK_CHECK(nvkmd_dev_alloc_mapped_mem(_dev, log_obj, 0x10000,  0x1000, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,  &ctx->cmdBuf));
+    VK_CHECK(nvkmd_dev_alloc_mapped_mem(_dev, log_obj,  0x1000,  0x1000, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,  &ctx->sem));
++   memset(ctx->sem->map, 0, 0x1000);
+ 
+ 	NV_CONTEXT_DMA_ALLOCATION_PARAMS ctxDmaParams = {
+ 		.flags =
+@@ -728,13 +790,14 @@ nvkmd_nvrm_create_exec_ctx_on(struct nvkmd_dev *_dev,
+                ceEngine = el.engineList[i];
+          }
+       }
+-      fprintf(stderr, "nvrm: upload queue async copy engine: %s (engine type 0x%x, 3D class 0x%x)\n",
+-              ceEngine ? "found" : "none - graphics channel", (unsigned)ceEngine, (unsigned)pdev->base.dev_info.cls_eng3d);
++      if (nvkmd_nvrm_diag_on())
++         fprintf(stderr, "nvrm: upload queue async copy engine: %s (engine type 0x%x, 3D class 0x%x)\n",
++                 ceEngine ? "found" : "none - graphics channel", (unsigned)ceEngine, (unsigned)pdev->base.dev_info.cls_eng3d);
+       if (!ceEngine) ctx->ceOnly = false;
+    }
+    NvU32 engineType = ctx->ceOnly ? ceEngine : NV2080_ENGINE_TYPE_GRAPHICS;
+    NvHandle chanParent = pdev->hDevice;
+-   if (!ctx->ceOnly && nvrm610_on("TSG")) {
++   if (!ctx->ceOnly && !nvrm_xnu_is_legacy() && nvrm610_on("TSG")) {
+       NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS tp = { .hVASpace = pdev->hVaSpace, .engineType = engineType };
+       NV_STATUS ts = nvRmApiAlloc(&rm, pdev->hDevice, &ctx->hTsg, KEPLER_CHANNEL_GROUP_A, &tp);
+       if (ts == NV_OK) {
+@@ -775,15 +838,70 @@ nvkmd_nvrm_create_exec_ctx_on(struct nvkmd_dev *_dev,
+ 		.flags         = (ctx->hCtxShare || ctx->ceOnly) ? DRF_DEF(OS04, _FLAGS, _PRIVILEGED_CHANNEL, _TRUE) : 0,   /* 610: 0x20 on both */
+ 		.hContextShare = ctx->hCtxShare,
+ 		.hVASpace      = ctx->hCtxShare ? 0 : pdev->hVaSpace,   /* RM: hContextShare and hVASpace are exclusive */
+-		.hUserdMemory  = {nvkmd_nvrm_mem(ctx->userD)->hMemoryPhys},
++		.hUserdMemory  = {ctx->userD ? nvkmd_nvrm_mem(ctx->userD)->hMemoryPhys : 0},
+ 		.userdOffset   = {0},
+ 		.engineType    = engineType,
+ 	};
+    if (nvrm_xnu_is_legacy()) {
+-      /* The legacy RM reads the block NVIDIA's own driver fills: error notifier, buffer, GPFIFO offset and entries,
+-       * flags. Everything after them is cleared, so no newer field lands on an older one. USERD is the RM's. */
++      /* 387 RM checks gpFifoOffset + gpFifoEntries*8 <= hObjectBuffer->Limit AND writes gpFifoOffset directly to
++       * RAMFC_GP_BASE. Reserve a virtual-only 128 MiB VA window at 0x4000000 (zero RAM) wrapped in a ContextDma
++       * (limit = 0x7ffffff) and map each channel's 256 KiB gpFifo into it so baseVA + slot*0x40000 <= 0x7ffffff! */
++      static pthread_mutex_t gpPoolMtx = PTHREAD_MUTEX_INITIALIZER;
++      static NvHandle gpPoolClient = 0, gpPoolVa = 0, gpPoolDma = 0;
++      static NvU64 gpPoolBase = 0;
++      static uint32_t gpPoolSlot = 0;
++      NvHandle hBufDma = 0;
++      NvU64 gpVa = createChannelParams.gpFifoOffset;
++
++      pthread_mutex_lock(&gpPoolMtx);
++      if (gpPoolClient != pdev->hClient || !gpPoolDma) {
++         gpPoolClient = pdev->hClient;
++         gpPoolVa = 0; gpPoolDma = 0; gpPoolBase = 0; gpPoolSlot = 0;
++         NV_MEMORY_ALLOCATION_PARAMS vp = {
++            .owner = pdev->hClient,
++            .type = NVOS32_TYPE_IMAGE,
++            .flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE | NVOS32_ALLOC_FLAGS_USE_BEGIN_END,
++            .attr = DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH) | DRF_DEF(OS32, _ATTR, _COMPR, _NONE),
++            .size = 0x8000000ull, /* 128 MiB virtual-only */
++            .alignment = 0x40000ull,
++            .rangeLo = 0x4000000ull,
++            .rangeHi = 0x10000000ull,
++         };
++         if (nvRmApiAlloc(&rm, pdev->hDevice, &gpPoolVa, NV50_MEMORY_VIRTUAL, &vp) == NV_OK) {
++            gpPoolBase = vp.offset;
++            NV_CONTEXT_DMA_ALLOCATION_PARAMS dp = {
++               .flags = DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
++               .hMemory = gpPoolVa,
++               .offset = 0,
++               .limit = 0x7ffffffull,
++            };
++            if (nvRmApiAlloc(&rm, pdev->hDevice, &gpPoolDma, NV01_CONTEXT_DMA, &dp) != NV_OK)
++               gpPoolDma = 0;
++         }
++      }
++      if (gpPoolDma && gpPoolBase < 0x7fc0000ull) {
++         const uint32_t slot = gpPoolSlot++;
++         const NvU64 relOff = (NvU64)slot * 0x40000ull;
++         if (gpPoolBase + relOff + 0x40000ull <= 0x8000000ull) {
++            NvU64 dmaOff = relOff;
++            NvU32 simpleFl = DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
++            NV_STATUS ms = nvRmApiMapMemoryDma(&rm, pdev->hDevice, gpPoolVa, nvkmd_nvrm_mem(ctx->gpFifo)->hMemoryPhys,
++                                               0, 0x40000ull, simpleFl, &dmaOff);
++            if (ms == NV_OK) {
++               hBufDma = gpPoolDma;
++               gpVa = dmaOff;
++            }
++            if (nvmtl_cfg_getenv("NVRM_XNU_TRACE"))
++               fprintf(stderr, "nvrm-legacy: gpPool base=%#llx slot=%u rel=%#llx -> dmaOff=%#llx rc=%#x hBufDma=0x%x\n",
++                       (unsigned long long)gpPoolBase, slot, (unsigned long long)relOff, (unsigned long long)dmaOff,
++                       (unsigned)ms, (unsigned)hBufDma);
++         }
++      }
++      pthread_mutex_unlock(&gpPoolMtx);
++
+       NV_CHANNEL_ALLOC_PARAMS lp = { .hObjectError = createChannelParams.hObjectError,
+-                                     .gpFifoOffset = createChannelParams.gpFifoOffset,
++                                     .hObjectBuffer = hBufDma ? hBufDma : createChannelParams.hObjectError,
++                                     .gpFifoOffset = gpVa,
+                                      .gpFifoEntries = createChannelParams.gpFifoEntries };
+       createChannelParams = lp;
+    }
+@@ -810,7 +928,8 @@ nvkmd_nvrm_create_exec_ctx_on(struct nvkmd_dev *_dev,
+ 		        (unsigned)ctx->hChannel, (unsigned)engineType);
+ 
+ 	NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS scheduleParams = {.bEnable = NV_TRUE};
+-	NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, sizeof(scheduleParams)));
++	const NvU32 schedSz = nvrm_xnu_is_legacy() ? (NvU32)sizeof(NvBool) : (NvU32)sizeof(scheduleParams);
++	NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, schedSz));
+ 
+ 	if (nvrm_xnu_is_legacy()) {
+ 		/* USERD = the channel's control page, mapped from the channel object as NVIDIA's own driver does
+@@ -858,12 +977,32 @@ legacy_channel_ready: ;   /* a label must precede a statement before C23 */
+          NVB0B5_ALLOCATION_PARAMETERS ceParams = { .version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1, .engineType = ceEngine };
+          cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, &ceParams);
+       }
++      if (cs != NV_OK && nvrm_xnu_is_legacy()) {
++         /* 387 RM engineType enum values differ from 610 (e.g. COPY0..2); try version 1 (0x01..0x24) then version 0 (0..2). */
++         for (NvU32 et = 1; et <= 0x24 && cs != NV_OK; et++) {
++            NVB0B5_ALLOCATION_PARAMETERS ceParams = { .version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1, .engineType = et };
++            ctx->subchannels.hCopy = 0;
++            cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, &ceParams);
++            if (cs == NV_OK && nvmtl_cfg_getenv("NVRM_XNU_TRACE"))
++               fprintf(stderr, "nvrm-legacy: CE alloc class 0x%x v1 engineType 0x%x -> OK!\n",
++                       (unsigned)pdev->base.dev_info.cls_copy, (unsigned)et);
++         }
++         for (NvU32 ei = 0; ei < 3 && cs != NV_OK; ei++) {
++            NVB0B5_ALLOCATION_PARAMETERS ceParams = { .version = 0, .engineType = ei };
++            ctx->subchannels.hCopy = 0;
++            cs = nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCopy, pdev->base.dev_info.cls_copy, &ceParams);
++            if (cs == NV_OK && nvmtl_cfg_getenv("NVRM_XNU_TRACE"))
++               fprintf(stderr, "nvrm-legacy: CE alloc class 0x%x v0 engineInstance %u -> OK!\n",
++                       (unsigned)pdev->base.dev_info.cls_copy, (unsigned)ei);
++         }
++      }
+       /* The one piece of field evidence for why a copy queue did or did not come up on the graphics channel.
+        * vk_logw reaches the plugin's debug messenger, which writes it to nvmtl.log as an "nvk-reason:" line that
+        * Send logs collects; a stderr line reaches neither nvmtl.log nor the kernel log. */
+-      vk_logw(VK_LOG_OBJS(log_obj),
+-              "nvrm copy-engine retry: class 0x%x refused on the graphics channel rc 0x%x; partner lookup rc 0x%x, %u partner(s), engine 0x%x; retry rc 0x%x",
+-              (unsigned)pdev->base.dev_info.cls_copy, (unsigned)first, (unsigned)ps, (unsigned)pl.numPartners, (unsigned)ceEngine, (unsigned)cs);
++      if (cs != NV_OK || nvkmd_nvrm_diag_on())
++         vk_logw(VK_LOG_OBJS(log_obj),
++                 "nvrm copy-engine retry: class 0x%x refused on the graphics channel rc 0x%x; partner lookup rc 0x%x, %u partner(s), engine 0x%x; retry rc 0x%x",
++                 (unsigned)pdev->base.dev_info.cls_copy, (unsigned)first, (unsigned)ps, (unsigned)pl.numPartners, (unsigned)ceEngine, (unsigned)cs);
+    }
+    NV_CHECK(cs);
+    if (!ctx->ceOnly) {   /* b81: a copy-engine channel carries the copy class only (610 trace 242-246) */
+@@ -943,7 +1082,7 @@ legacy_channel_ready: ;   /* a label must precede a statement before C23 */
+       }
+    }
+ 
+-   if (!ctx->ceOnly && nvrm610_on("PREEMPT")) {
++   if (!ctx->ceOnly && (!nvrm_xnu_is_legacy() || nvmtl_cfg_getenv("NVK_PREEMPT_LOG")) && nvrm610_on("PREEMPT")) {
+       /* b81 trace 324: CILP_SET, cilp = CTA, gfxp = WFI, on the TSG; no GFXP and no ctxsw buffers (610 binds none).
+        * CTA is the mode batch 38 measured to hold an 8 s dispatch; GFXP is the half 610 never asks for. */
+       NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS pm = {
+@@ -1063,8 +1202,8 @@ nvrm_gsub_submit(struct nvkmd_nvrm_exec_ctx *ctx, struct vk_object_base *log_obj
+       return r;
+ 
+    ctx->wSeq++;
+-   write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, ctx->sem->va->addr, ctx->wSeq, true);
++   write_l2_sysmem_tail(&ctx->push, pdev->channelClass);
++   write_semaphore_release(&ctx->push, pdev->channelClass, ctx->sem->va->addr, ctx->wSeq, true);
+    const struct nvkmd_ctx_exec seg = {
+       .addr = ctx->cmdBuf->va->addr + 4 * (uint64_t)(ctx->segStart - (uint32_t *)ctx->cmdBuf->map),
+       .size_B = 4 * (uint32_t)(ctx->push.end - ctx->segStart),
+@@ -1123,7 +1262,7 @@ nvrm_gsub_ctx_wait(struct nvkmd_nvrm_exec_ctx *ctx, struct vk_object_base *log_o
+       if (k == 0)
+          continue;
+       if (k > 0 && ctx->push.limit - ctx->push.end >= 6 + 32) {   // the acquire + the tail (<= 30 dw) still fit
+-         write_semaphore_acquire(&ctx->push, semVA, seq);
++         write_semaphore_acquire(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass, semVA, seq);
+          nvkmd_nvrm_gsub_count(NVRM_GS_ACQUIRE);
+          pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);   /* r3-diag */
+          nvkmd_nvrm_slots[ctx->slot1 - 1].acqVA = semVA; nvkmd_nvrm_slots[ctx->slot1 - 1].acqSeq = seq;
+@@ -1247,8 +1386,8 @@ nvkmd_nvrm_exec_ctx_flush(struct nvkmd_ctx *_ctx,
+ 
+    ctx->wSeq++;
+ 
+-   write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, semAdrGpu, ctx->wSeq, true);
++   write_l2_sysmem_tail(&ctx->push, pdev->channelClass);
++   write_semaphore_release(&ctx->push, pdev->channelClass, semAdrGpu, ctx->wSeq, true);
+ 
+    struct nvkmd_ctx_exec semExec = {
+    	.addr = ctx->cmdBuf->va->addr,
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+index 2db6f55..26e3063 100644
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+@@ -45,7 +45,7 @@ nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
+    /* b73: the device's ONE graphics non-stall event. Best effort: without it waits keep the polling backoff. */
+    dev->osEvent = -1;
+    dev->hEvent = 0;
+-   {
++   if (!nvrm_xnu_is_legacy()) {
+       struct NvRmApi rm;
+       nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+       dev->osEvent = NVRM_OPEN(rm.nodeName);
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+index a3725c6..ac89895 100644
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -8,6 +8,7 @@
+ #include "vk_log.h"
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <sys/mman.h>
+ 
+ #include "util/u_memory.h"
+ #include "util/hash_table.h"
+@@ -20,6 +21,7 @@
+ /* nvk69: app memory that may be GPU-cached in L2 when it lands in system RAM. Defined here and in
+  * nvkmd_nvrm_mem.c, not in nvkmd.h (a new enumerator there reaches every object's DWARF).
+  * bit 6 must stay free in enum nvkmd_mem_flags - nvkmd.h has COHERENT = 1 << 5 (26.3) and NVKMD_MEM_BAR = 1 << 7. */
++static uint32_t nvrm_host_handle_next;
+ #define NVK69_MEM_GPU_CACHED ((enum nvkmd_mem_flags)(1u << 6))
+ 
+ 
+@@ -195,10 +197,13 @@ nvkmd_nvrm_alloc_tiled_mem(struct nvkmd_dev *_dev,
+ 	bool isSystemMem = (flags & NVKMD_MEM_GART) != 0;
+ 	/* nvk-nvbig: a big-page VRAM allocation is a whole number of 64 KB pages, and the GPU mapping of the whole
+ 	 * allocation starts on a 64 KB VA boundary, as on NVIDIA's driver (NV610-MAP.md:249-255). */
++	const uint64_t big_page_B = (pdev->base.dev_info.cls_eng3d < 0xc097 /* PASCAL_A */) ? (128ull * 1024ull) : NVK_NV_BIG_PAGE_B;
++	const bool use_big_page = !isSystemMem && nvkmd_nvrm_vram_big() &&
++	                          (pte_kind != 0 || size_B >= big_page_B);
+ 	uint64_t nvbig_va_align_B = va_align_B;
+-	if (!isSystemMem && nvkmd_nvrm_vram_big()) {
+-		size_B = align64(size_B, NVK_NV_BIG_PAGE_B);
+-		nvbig_va_align_B = MAX2(va_align_B, NVK_NV_BIG_PAGE_B);
++	if (use_big_page) {
++		size_B = align64(size_B, big_page_B);
++		nvbig_va_align_B = MAX2(va_align_B, big_page_B);
+ 	}
+ 	static int nvhuge_on = -1;
+ 	if (nvhuge_on < 0) { const char *e = getenv("NVK_HUGEPAGE"); nvhuge_on = (e && *e == '1') ? 1 : 0; }
+@@ -265,9 +270,9 @@ nvkmd_nvrm_alloc_tiled_mem(struct nvkmd_dev *_dev,
+ 			static int nonc = -1, big = -1;
+ 			if (nonc < 0) { const char *e = getenv("NVK_NO_NONCONTIG"); nonc = (e && *e && *e != '0') ? 0 : 1; }
+ 			if (big < 0) { const char *e = getenv("NVK_NO_BIGPAGE"); big = (e && *e && *e != '0') ? 0 : 1; }
+-			if (nonc)
++			if (nonc && use_big_page)
+ 				params.attr |= DRF_DEF(OS32, _ATTR, _PHYSICALITY, _ALLOW_NONCONTIGUOUS);
+-			if (big) {
++			if (big && use_big_page) {
+ 				params.attr &= ~(0x3u << 23);     /* NVOS32_ATTR_PAGE_SIZE is 24:23 (nvos.h) */
+ 				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
+ 			}
+@@ -299,6 +304,19 @@ nvkmd_nvrm_alloc_tiled_mem(struct nvkmd_dev *_dev,
+ 
+ 	NvHandle hMemoryPhys = 0;
+    NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
++   if (nvRes != NV_OK && nvrm_xnu_is_legacy() && !isSystemMem) {
++      /* Legacy 387 RM fallback: retry with plain 4 KB contiguous vidmem if BIG/NONCONTIG/PERSISTENT was rejected. */
++      NV_MEMORY_ALLOCATION_PARAMS fb = params;
++      fb.flags &= ~NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM;
++      fb.attr &= ~(0x3u << 23);
++      fb.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
++      fb.attr &= ~(0x3u << 27);
++      hMemoryPhys = 0;
++      NV_STATUS r2 = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &fb);
++      fprintf(stderr, "nvrm-legacy: vidmem alloc %llu B rc %#x -> 4KB fallback rc %#x\n",
++              (unsigned long long)size_B, (unsigned)nvRes, (unsigned)r2);
++      nvRes = r2;
++   }
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+@@ -355,7 +373,6 @@ nvkmd_nvrm_import_dma_buf(struct nvkmd_dev *_dev,
+  * pins them for as long as the RM handle lives; free goes through the usual deferred path, so a channel still reading
+  * them keeps them pinned until it passes. Handles are ours to name (0x5eb00000 range, clear of RM's generated
+  * 0xcaf....; a duplicate retries the next). Placement is always system RAM, GPU-uncached (NVRM_HOST_OS02_FLAGS). */
+-static uint32_t nvrm_host_handle_next;
+ VkResult
+ nvkmd_nvrm_import_host_mem(struct nvkmd_dev *_dev,
+                            struct vk_object_base *log_obj,
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+index de827d0..551d786 100644
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -123,6 +123,15 @@ static uint8_t nvkmd_nvrm_sm_for_chipset(uint16_t chipset, uint32_t smVersion)
+    if (chipset >= 0x160) return 75;
+    if (chipset >= 0x14b) return 72;
+    if (chipset >= 0x140) return 70;
++   if (chipset >= 0x13b) return 62;
++   if (chipset >= 0x132) return 61;
++   if (chipset >= 0x130) return 60;
++   if (chipset >= 0x12b) return 53;
++   if (chipset >= 0x120) return 52;
++   if (chipset >= 0x110) return 50;
++   if (chipset >= 0x0f0) return 35;
++   if (chipset >= 0x0ea) return 32;
++   if (chipset >= 0x0e0) return 30;
+    return (smVersion >> 8) * 10 + (smVersion & 0xf);
+ }
+ 
+@@ -496,9 +505,30 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
+    NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS getNameParams = {
+       .gpuNameStringFlags = NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII,
+    };
+-   NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &getNameParams, sizeof(getNameParams)));
+    NV2080_CTRL_GPU_GET_SHORT_NAME_STRING_PARAMS getShortNameParams = {};
+-   NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING, &getShortNameParams, sizeof(getShortNameParams)));
++   if (nvrm_xnu_is_legacy()) {
++      /* 387 RM had union { NvU8 ascii[64]; NvU16 unicode[64]; } (132 B total) vs 610 RM ascii-only (68 B). */
++      struct {
++         NvU32 gpuNameStringFlags;
++         union {
++            NvU8 ascii[NV2080_GPU_MAX_NAME_STRING_LENGTH];
++            NvU16 unicode[NV2080_GPU_MAX_NAME_STRING_LENGTH];
++         } gpuNameString;
++      } legacyName = { .gpuNameStringFlags = NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII };
++      if (nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &legacyName, sizeof(legacyName)) == NV_OK) {
++         memcpy(getNameParams.gpuNameString.ascii, legacyName.gpuNameString.ascii, sizeof(getNameParams.gpuNameString.ascii));
++      } else {
++         snprintf((char *)getNameParams.gpuNameString.ascii, sizeof(getNameParams.gpuNameString.ascii),
++                  "NVIDIA GeForce (0x%04x)", ci->pci_info.device_id);
++      }
++      if (nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING, &getShortNameParams, sizeof(getShortNameParams)) != NV_OK) {
++         snprintf((char *)getShortNameParams.gpuShortNameString, sizeof(getShortNameParams.gpuShortNameString),
++                  "NV%x", (unsigned)(archInfoParams.architecture | archInfoParams.implementation));
++      }
++   } else {
++      NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &getNameParams, sizeof(getNameParams)));
++      NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING, &getShortNameParams, sizeof(getShortNameParams)));
++   }
+ 
+    NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS classListParams = {};
+    NV_CHECK(nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &classListParams, sizeof(classListParams)));
+@@ -522,13 +552,13 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
+ 	};
+    if (nvrm_xnu_is_legacy()) {
+       /* The legacy RM refuses a whole list for one index it does not know, so each is asked on its own; a missing
+-       * one keeps the Maxwell value (64 warps per SM, 1 SM per TPC). The SM version is required. */
++       * one keeps the Maxwell value (64 warps per SM, 1 SM per TPC). On 387 RM, probe/fallback SM version from chipset. */
+       static const uint32_t dflt[3] = { 0, 64, 1 };
+       for (unsigned i = 0; i < 3; i++) {
+          NV0080_CTRL_GR_GET_INFO_V2_PARAMS one = { .grInfoListSize = 1, .grInfoList = { { .index = grGetInfoParams.grInfoList[i].index } } };
+          NV_STATUS gs = nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GR_GET_INFO_V2, &one, sizeof(one));
+          grGetInfoParams.grInfoList[i].data = gs == NV_OK ? one.grInfoList[0].data : dflt[i];
+-         if (i == 0) NV_CHECK(gs);
++         /* Note: nvkmd_nvrm_sm_for_chipset() resolves GM20x/GP10x/GK10x from chipset even if SM_VERSION index differs. */
+       }
+    } else
+    NV_CHECK(nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GR_GET_INFO_V2, &grGetInfoParams, sizeof(grGetInfoParams)));
+@@ -552,7 +582,19 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
+       }
+       gpcCount = val[0];
+       tpcCount = val[1];
+-      if (!tpcCount) { vkRes = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED, "nvrm: legacy RM gave no TPC count"); goto error; }
++      if (!tpcCount) {
++         /* 387 RM split 0080 (device) vs 2080 (subdevice) GR_GET_INFO; derive conservative GPC/TPC if 0080 rejects subdevice indices. */
++         const uint32_t chip = archInfoParams.architecture | archInfoParams.implementation;
++         if (ci->pci_info.device_id == 0x1402) { gpcCount = 2; tpcCount = 6; }        /* GTX 950 (GM206, 6 SMM) */
++         else if (chip == 0x126)               { gpcCount = 2; tpcCount = 8; }        /* GTX 960 (GM206, 8 SMM) */
++         else if ((chip & 0x1f0) == 0x110)     { gpcCount = 1; tpcCount = 5; }        /* GM10x */
++         else if ((chip & 0x1f0) == 0x120)     { gpcCount = 4; tpcCount = 16; }       /* GM20x */
++         else if ((chip & 0x1f0) == 0x130)     { gpcCount = 2; tpcCount = 10; }       /* GP10x */
++         else                                  { gpcCount = 1; tpcCount = 4; }
++         if (nvmtl_cfg_getenv("NVRM_XNU_TRACE"))
++            fprintf(stderr, "nvrm: legacy GR topology fallback for dev 0x%04x chip %#x -> gpc=%u tpc=%u\n",
++                    ci->pci_info.device_id, chip, gpcCount, tpcCount);
++      }
+    } else NV_CHECK(gpcMaskStatus);
+ 	for (uint32_t gpcId = 0; gpcId < 32; gpcId++) {
+ 		if ((1U << gpcId) & gpcMaskParams.gpcMask) {
+diff --git a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+index e4b9e55..f480288 100644
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -64,7 +64,80 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
+ 		params.rangeLo = 0x200000000ull;
+ 		params.rangeHi = 0xffffffffffull;
+ 	}
+-	switch (pte_kind) {
++	if (pdev->base.dev_info.cls_eng3d < 0xc597 /* TURING_A */) {
++		/* Kepler/Maxwell/Pascal (nvc0/gm107/gp100) uncompressed MMU PTE kinds. */
++		switch (pte_kind) {
++			case 0x00: /* NV_MMU_PTE_KIND_PITCH */
++				params.type = NVOS32_TYPE_IMAGE;
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0xfe: /* NV_MMU_PTE_KIND_GENERIC_16BX2 */
++				params.type = NVOS32_TYPE_IMAGE;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0x01: /* NV_MMU_PTE_KIND_Z16 */
++				params.type = NVOS32_TYPE_DEPTH;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++				params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0x11: /* NV_MMU_PTE_KIND_S8Z24 */
++				params.type = NVOS32_TYPE_STENCIL;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++				params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8Z24);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0x46: /* NV_MMU_PTE_KIND_Z24S8 */
++				params.type = NVOS32_TYPE_STENCIL;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++				params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0x7b: /* NV_MMU_PTE_KIND_ZF32 */
++				params.type = NVOS32_TYPE_DEPTH;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT);
++				params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0xc3: /* NV_MMU_PTE_KIND_ZF32_X24S8 */
++				params.type = NVOS32_TYPE_DEPTH;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _64);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT);
++				params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32_X24S8);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			case 0x2a: /* NV_MMU_PTE_KIND_S8 */
++				params.type = NVOS32_TYPE_STENCIL;
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _8);
++				params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++				params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
++				params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++				params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8);
++				params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++				break;
++			default:
++				fprintf(stderr, "[!] unsupported legacy pte_kind(%#x)\n", pte_kind);
++				return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: unsupported legacy pte_kind %#x", pte_kind);
++		}
++	} else switch (pte_kind) {
+ 		case 0x1:
+ 			params.type = NVOS32_TYPE_DEPTH;
+ 			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);
+@@ -127,7 +200,11 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiAlloc(NV50_MEMORY_VIRTUAL, pte_kind %#x) -> NV_STATUS %#x", pte_kind, nvRes);
+    }
+-   if (pte_kind != 0 && params.format != pte_kind) {
++   /* Legacy 387 RM chooses the exact hardware PTE kind from params.type/attr; accept
++    * params.format == 0 for compatibility with earlier NVRMLegacy builds that copied
++    * comprCovg (+0x48) instead of format (+0x44), while still rejecting any mismatched kind. */
++   if (pte_kind != 0 && params.format != pte_kind &&
++       !(nvrm_xnu_is_legacy() && params.format == 0)) {
+       fprintf(stderr, "[!] params.format(%#x) != pte_kind(%#x)\n", params.format, pte_kind);
+       nvkmd_va_free(&va->base);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */

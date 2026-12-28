@@ -1,0 +1,35 @@
+# Build / staging / upstream checkout directories
+work/
+build/
+stage/
+out/
+
+# Compiled binaries, kernel extensions, and installers (never commit!)
+*.kext/
+*.bundle/
+*.pkg
+*.dmg
+*.dylib
+*.a
+*.o
+*.spv
+*.kc
+*.air
+*.metallib
+tests/nv950-mtltest
+tests/vk-test/nv950-vktest
+tests/vk-test/nv950-3dtest
+tests/vk-test/nv950-caps
+
+# Generated Apple-derived ABI headers (must be generated locally)
+iofam/
+re/
+vt/
+gen-*/
+
+# OS / Editor junk
+.DS_Store
+*.swp
+*.bak*
+__pycache__/
+*.pyc

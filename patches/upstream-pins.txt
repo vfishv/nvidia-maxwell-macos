@@ -1,0 +1,44 @@
+# Pinned Upstream Revisions & Artifacts
+# Reproducible build manifest for nvidia-maxwell-macos (macOS 12 Monterey / x86_64)
+
+# 1. NullMoth nvidia-macos-driver (GPL-3.0-only)
+UPSTREAM_DRIVER_URL=https://github.com/vfishv/nvidia-macos-driver.git
+UPSTREAM_DRIVER_COMMIT=9efb20ca8a59cc5f04610bd2d43480a89f16af17
+
+# 2. Mesa 3D (MIT) — NVK Vulkan 1.3 driver + NAK shader compiler
+MESA_URL=https://gitlab.freedesktop.org/mesa/mesa.git
+MESA_TAG=mesa-26.3.0-rc3
+MESA_COMMIT=90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
+MESA_NVK_RELEASE=3.1
+MESA_NVK_EXTRA_PATCHES=nvk-legacy-rm
+MESA_NVK_FLOOR=12.0
+
+# 3. NVIDIA open-gpu-kernel-modules (MIT / GPL-2.0) — RM SDK headers only
+OGKM_URL=https://github.com/NVIDIA/open-gpu-kernel-modules.git
+OGKM_COMMIT=e4a5faa2567f28c8eabe0ebb6422b6d0abcf37eb
+
+# 4. Khronos Vulkan-Headers & Vulkan-Loader (Apache-2.0)
+VULKAN_TAG=v1.4.367
+VULKAN_HEADERS_COMMIT=9fbc2a782ee3f8a4db64e7d991e23da75e893f44
+VULKAN_LOADER_COMMIT=aa6dee8385afe4b2cc0152d086af2184743e16fd
+
+# 5. NVIDIA macOS High Sierra WebDriver 387 (Proprietary — NOT redistributed!)
+# Fetched directly by the user or scripts/01-prepare-wd387.sh from NVIDIA CDN.
+WD387_PKG_NAME=WebDriver-387.10.10.10.40.140.pkg
+WD387_PKG_URL=https://images.nvidia.com/mac/pkg/387/WebDriver-387.10.10.10.40.140.pkg
+WD387_PKG_SHA256=a877c0ef81fbbb4d42bee6c1de063fff47d610a5397ffc6ce7617f28269bfe73
+WD387_PKG_SIZE=63950155
+
+# Patch application order:
+#   On nvidia-macos-driver @ 9efb20ca8a59cc5f04610bd2d43480a89f16af17:
+#     1. patches/nvrmlegacy-maxwell.patch
+#     2. patches/nvaccel-macos12.patch
+#     3. patches/nvmtl-macos12.patch
+#   On Mesa @ 90a959eb (after build_nvk.sh REL=3.1 + NVK_EXTRA_PATCHES=nvk-legacy-rm):
+#     4. patches/nvk-maxwell.patch
+
+# Patch SHA-256 checksums
+# 40b0ef4003bbfff6c8fbbc2c050210db293bbcf5a8f8477cd2d2895e28ec5542  nvrmlegacy-maxwell.patch
+# ff723e03138def2ff26e14ed25138fc7df18edcc547632238589d5b27ac5a00c  nvaccel-macos12.patch
+# a3837420b702f8430f43835939081435158269e31a8b4b87102157b505546a1b  nvmtl-macos12.patch
+# 276238a2911d42962b49c9a36349018dea217737b660af61e5a6f14096e4beec  nvk-maxwell.patch

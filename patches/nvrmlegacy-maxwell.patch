@@ -1,0 +1,438 @@
+diff --git a/kexts/NVRMLegacy/Info.plist b/kexts/NVRMLegacy/Info.plist
+index 40d15fe..52e3042 100644
+--- a/kexts/NVRMLegacy/Info.plist
++++ b/kexts/NVRMLegacy/Info.plist
+@@ -22,7 +22,7 @@
+ 			<!-- its own match category: it sits beside NVIDIA's driver on the same card instead of replacing it -->
+ 			<key>IOMatchCategory</key><string>NVRMLegacy</string>
+ 			<key>IOUserClientClass</key><string>NVRMLegacyClient</string>
+-			<key>IOProbeScore</key><integer>100</integer>
++			<key>IOProbeScore</key><integer>200</integer>
+ 		</dict>
+ 	</dict>
+ 	<key>OSBundleLibraries</key>
+diff --git a/kexts/NVRMLegacy/NVRMLegacy.cpp b/kexts/NVRMLegacy/NVRMLegacy.cpp
+index ccdc147..1068df7 100644
+--- a/kexts/NVRMLegacy/NVRMLegacy.cpp
++++ b/kexts/NVRMLegacy/NVRMLegacy.cpp
+@@ -58,6 +58,9 @@ NvU32 NvRmAllocRoot(NvU32 *phClient);
+ NvU32 NvRmAlloc(NvU32 hClient, NvU32 hParent, NvU32 hObject, NvU32 hClass, void *pAllocParms);
+ NvU32 NvRmAllocMemory64(NvU32 hClient, NvU32 hParent, NvU32 hMemory, NvU32 hClass, NvU32 flags,
+                         void **ppAddress, NvU64 *pLimit);
++NvU32 NvRmAllocContextDma2(NvU32 hClient, NvU32 hDma, NvU32 hClass, NvU32 flags,
++                           NvU32 hMemory, NvU64 offset, NvU64 limit);
++NvU32 NvRmVidHeapControl(void *pVidHeapControlParms);
+ NvU32 NvRmFree(NvU32 hClient, NvU32 hParent, NvU32 hObject);
+ NvU32 NvRmControl(NvU32 hClient, NvU32 hObject, NvU32 cmd, void *pParams, NvU32 paramsSize);
+ NvU32 NvRmMapMemory(NvU32 hClient, NvU32 hDevice, NvU32 hMemory, NvU64 offset, NvU64 length,
+@@ -83,7 +86,7 @@ static uint32_t gChanValve = 0;
+ 
+ // Connection types, as the userland driver opens them: 0 = control node, 1 = device node.
+ enum { kTypeCtl = 0, kTypeDev = 1 };
+-enum { kMaxClients = 16, kMaxMaps = 512, kMaxRanges = 64, kMaxHostMem = 256 };
++enum { kMaxClients = 16, kMaxMaps = 512, kStackRanges = 64, kMaxMapRanges = 65536, kMaxHostMem = 1024 };
+ // The connection, mapping and import tables are shared by every process. Without a reserve one ordinary process could
+ // fill each of them and leave the window server unable to open a connection or map anything. Callers with uid >= 500
+ // may use at most three quarters of each table, and one such process at most kConnsPerPid connections; system
+@@ -95,6 +98,76 @@ class NVRMLegacy;
+ 
+ // One host-memory import: user pages wired and mapped into the kernel for the RM, released on free or close.
+ struct HostMem { NvU32 hClient, hMemory; IOMemoryDescriptor *md; IOMemoryMap *map; };
++
++// Exact 387 macOS NVDAResmanWeb NVOS32_PARAMETERS (0xb0 = 176 bytes), verified against 387 GeForceWeb.kext.
++struct Nvos32Legacy387 {
++    NvHandle hRoot;             // 0x00
++    NvHandle hObjectParent;     // 0x04
++    NvU32    function;          // 0x08 (2 = ALLOC_SIZE, 27 = ALLOC_OS_DESCRIPTOR)
++    NvHandle hVASpace;          // 0x0c
++    NvS16    ivcHeapNumber;     // 0x10
++    NvU16    _pad12;            // 0x12
++    NvV32    status;            // 0x14
++    NvU64    total;             // 0x18
++    NvU64    free;              // 0x20
++    union {
++        struct {
++            NvU32    owner;           // 0x28
++            NvHandle hMemory;         // 0x2c
++            NvU32    type;            // 0x30
++            NvU32    flags;           // 0x34
++            NvS32    pitch;           // 0x38 (IN/OUT -> internal +0x0c)
++            NvU32    _pad3c;          // 0x3c
++            NvU32    attr;            // 0x40 (IN/OUT)
++            NvU32    format;          // 0x44 (IN/OUT - PTE kind)
++            NvU32    comprCovg;       // 0x48 (IN/OUT)
++            NvU32    zcullCovg;       // 0x4c (IN/OUT)
++            NvU32    partitionStride; // 0x50 (OUT = 256)
++            NvU32    width;           // 0x54 (IN)
++            NvU32    height;          // 0x58 (IN)
++            NvU32    _pad5c;          // 0x5c
++            NvU64    size;            // 0x60
++            NvU64    alignment;       // 0x68
++            NvU64    offset;          // 0x70
++            NvU64    limit;           // 0x78
++            NvU64    address;         // 0x80
++            NvU64    rangeBegin;      // 0x88
++            NvU64    rangeEnd;        // 0x90
++            NvU32    attr2;           // 0x98
++            NvU32    ctagOffset;      // 0x9c
++            NvU32    _tail[4];        // 0xa0..0xaf
++        } AllocSize;
++        struct {
++            NvHandle hMemory;         // 0x28
++            NvU32    type;            // 0x2c
++            NvU32    flags;           // 0x30
++            NvU32    attr;            // 0x34
++            NvU32    descriptorType;  // 0x38 (8 = IOMemoryDescriptor *)
++            NvU32    _pad3c;          // 0x3c
++            NvP64    descriptor;      // 0x40
++            NvU64    limit;           // 0x48
++            NvU32    attr2;           // 0x50
++            NvU32    _tail[23];       // 0x54..0xaf
++        } AllocOsDesc;
++        NvU8 raw[0x88];               // 0x28..0xaf
++    } data;
++};
++static_assert(sizeof(Nvos32Legacy387) == 0xb0, "387 NVOS32_PARAMETERS size");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.attr) == 0x40, "387 AllocSize.attr");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.format) == 0x44, "387 AllocSize.format");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.comprCovg) == 0x48, "387 AllocSize.comprCovg");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.zcullCovg) == 0x4c, "387 AllocSize.zcullCovg");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.width) == 0x54, "387 AllocSize.width");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.height) == 0x58, "387 AllocSize.height");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.size) == 0x60, "387 AllocSize.size");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.alignment) == 0x68, "387 AllocSize.alignment");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.offset) == 0x70, "387 AllocSize.offset");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.rangeBegin) == 0x88, "387 AllocSize.rangeBegin");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.rangeEnd) == 0x90, "387 AllocSize.rangeEnd");
++static_assert(offsetof(Nvos32Legacy387, data.AllocSize.attr2) == 0x98, "387 AllocSize.attr2");
++static_assert(offsetof(Nvos32Legacy387, data.AllocOsDesc.descriptorType) == 0x38, "387 AllocOsDesc.descriptorType");
++static_assert(offsetof(Nvos32Legacy387, data.AllocOsDesc.descriptor) == 0x40, "387 AllocOsDesc.descriptor");
++static_assert(offsetof(Nvos32Legacy387, data.AllocOsDesc.limit) == 0x48, "387 AllocOsDesc.limit");
+ // One CPU mapping the RM made: the user sees only `cookie`.
+ struct MapRec { NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 len;
+                 IOMemoryDescriptor *md; IOMemoryMap *umap; };
+@@ -171,6 +244,11 @@ public:
+     }
+ 
+     bool ownsClient(NvU32 h) const { if (!h) return false; for (NvU32 c : fClients) if (c == h) return true; return false; }
++    NvU32 fNextHandle = 0xbe100001u;
++    NvU32 parentOf(NvU32 c, NvU32 h) const {
++        for (const Obj &o : fObjs) if (o.h && o.hClient == c && o.h == h) return o.parent;
++        return 0;
++    }
+     bool addClient(NvU32 h) { for (NvU32 &c : fClients) if (!c) { c = h; return true; } return false; }
+     void dropClient(NvU32 h) { for (NvU32 &c : fClients) if (c == h) c = 0; }
+     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
+@@ -193,6 +271,8 @@ public:
+     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+     IOPCIDevice *fPci = nullptr;
+     IOLock *fLock = nullptr;
++    NvU32 fGpuId = 0;
++    bool fHaveGpuId = false;
+     NVRMLegacyClient *fConns[kConnSlots] = {};
+     MapRec fMaps[kMaxMaps] = {};
+     HostMem fHost[kMaxHostMem] = {};
+@@ -217,11 +297,39 @@ bool NVRMLegacy::start(IOService *provider)
+     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
+     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
+                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
++    const NvU32 bdfId = (NvU32)((fPci->getBusNumber() << 8) | fPci->getDeviceNumber());
++    NvU32 tmpRoot = 0;
++    if (NvRmAllocRoot(&tmpRoot) == NV_OK && tmpRoot) {
++        NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids = {};
++        NV_STATUS st = NvRmControl(tmpRoot, tmpRoot, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, &ids, sizeof ids);
++        if (st == NV_OK) {
++            NvU32 firstValid = NV0000_CTRL_GPU_INVALID_ID;
++            for (unsigned i = 0; i < NV0000_CTRL_GPU_MAX_ATTACHED_GPUS; i++) {
++                NvU32 gid = ids.gpuIds[i];
++                if (gid == NV0000_CTRL_GPU_INVALID_ID) break;
++                if (firstValid == NV0000_CTRL_GPU_INVALID_ID) firstValid = gid;
++                if (gid == bdfId) { fGpuId = gid; fHaveGpuId = true; break; }
++            }
++            if (!fHaveGpuId && firstValid != NV0000_CTRL_GPU_INVALID_ID) {
++                fGpuId = firstValid;
++                fHaveGpuId = true;
++            }
++            LOG("RM attached gpuId query ok: bdf=%02x:%02x.%x expected=0x%x chosen=0x%x (matched=%d)",
++                fPci->getBusNumber(), fPci->getDeviceNumber(), fPci->getFunctionNumber(),
++                (unsigned)bdfId, (unsigned)fGpuId, (int)fHaveGpuId);
++        } else {
++            LOG("RM GET_ATTACHED_IDS returned 0x%x; falling back to bdfId=0x%x", (unsigned)st, (unsigned)bdfId);
++        }
++        NvRmFree(tmpRoot, tmpRoot, tmpRoot);
++    }
+     setName("NVRMLegacy");
+     registerService();
+     // NVAccel waits for this before it starts on the card (the same handshake NVRM.kext gives it).
+     fPci->setProperty("nvrm-claimed", kOSBooleanTrue);
+-    LOG("ready on %04x:%04x", fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID));
++    fPci->registerService();
++    LOG("ready on %04x:%04x (gpuId=0x%x, dynamic map ranges up to %u)",
++        fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID),
++        (unsigned)(fHaveGpuId ? fGpuId : bdfId), (unsigned)kMaxMapRanges);
+     return true;
+ }
+ 
+@@ -336,8 +444,8 @@ IOReturn NVRMLegacyClient::clientClose(void)
+         for (NvU32 &h : fClients) {
+             if (!h) continue;
+             releaseMaps(h, 0);
+-            releaseHostMem(h, 0);
+             NvRmFree(h, h, h);
++            releaseHostMem(h, 0);
+             dropObjs(h, 0);
+             h = 0;
+         }
+@@ -433,6 +541,7 @@ IOReturn NVRMLegacyClient::sEsc(OSObject *target, void *, IOExternalMethodArgume
+ static bool passThroughControl(NvU32 cmd)
+ {
+     switch (cmd) {
++    case NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS:
+     case NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES:
+     case NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST:
+     case NV2080_CTRL_CMD_GPU_GET_NAME_STRING:
+@@ -463,9 +572,15 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
+         if (p->paramsSize != sizeof(NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
+         auto *v2 = (NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *)kparams;
+         NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS v1 = {};
+-        v1.numClasses = NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE;
+-        v1.classList = NV_PTR_TO_NvP64(v2->classList);
++        // Two-step V1 query: first ask with classList=NULL for exact count, then clamp and fill.
+         NV_STATUS st = NvRmControl(p->hClient, p->hObject, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &v1, sizeof v1);
++        if (st == NV_OK && v1.numClasses > 0) {
++            v1.numClasses = NV_MIN(v1.numClasses, (NvU32)NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE);
++        } else {
++            v1.numClasses = NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE;
++        }
++        v1.classList = NV_PTR_TO_NvP64(v2->classList);
++        st = NvRmControl(p->hClient, p->hObject, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &v1, sizeof v1);
+         v2->numClasses = st == NV_OK ? NV_MIN(v1.numClasses, (NvU32)NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE) : 0;
+         return st;
+     }
+@@ -557,6 +672,11 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
+     // Room is checked before the RM call and the record is written only after it succeeds, so a failed or
+     // duplicate allocation never touches the table.
+     if (!hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
++    // 387 RM NvRmAlloc() takes hObjectNew by value and does not auto-generate handles when 0.
++    if (p->hObjectNew == 0) {
++        p->hObjectNew = fNextHandle++;
++        if (p->hObjectNew == 0) p->hObjectNew = fNextHandle++;
++    }
+     if (sz == 0 || NvP64_VALUE(p->pAllocParms) == NULL) {
+         NV_STATUS st0 = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, NULL);
+         if (st0 == NV_OK) recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
+@@ -565,22 +685,88 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
+     void *k = IOMallocZero(sz);
+     if (!k) return NV_ERR_NO_MEMORY;
+     if (copyin((user_addr_t)NvP64_VALUE(p->pAllocParms), k, sz)) { IOFree(k, sz); return NV_ERR_INVALID_ARGUMENT; }
+-    // Fields that are addresses or kernel-only in these blocks are cleared, so nothing user-chosen is used as one.
+-    if (sz == 376) {   // channel: the memory descriptors after the handles are physical placements for kernel use
+-        NV_CHANNEL_ALLOC_PARAMS *c = (NV_CHANNEL_ALLOC_PARAMS *)k;
+-        bzero(&c->instanceMem, sizeof c->instanceMem); bzero(&c->userdMem, sizeof c->userdMem);
+-        bzero(&c->ramfcMem, sizeof c->ramfcMem); bzero(&c->mthdbufMem, sizeof c->mthdbufMem);
+-        bzero(&c->errorNotifierMem, sizeof c->errorNotifierMem);
+-        bzero(&c->eccErrorNotifierMem, sizeof c->eccErrorNotifierMem);
+-        c->internalFlags = 0;
+-        NvU32 fl = c->flags;
+-        if (!nvrml_channel_admit(fUid, gChanValve, &fl)) { IOFree(k, sz); return NV_ERR_INSUFFICIENT_PERMISSIONS; }
+-        c->flags = fl;
+-    } else if (sz == 128) {
++    NV_STATUS st = NV_ERR_GENERIC;
++    if (p->hClass == 0x0002 && sz == 32) {
++        // NV01_CONTEXT_DMA: 387 RM allocates ContextDma objects via NvRmAllocContextDma2().
++        NV_CONTEXT_DMA_ALLOCATION_PARAMS *cd = (NV_CONTEXT_DMA_ALLOCATION_PARAMS *)k;
++        st = NvRmAllocContextDma2(p->hRoot, p->hObjectNew, p->hClass, cd->flags, cd->hMemory, cd->offset, cd->limit);
++    } else if (p->hClass == 0x003e && sz == 128) {
++        // NV01_MEMORY_SYSTEM: 387 RM allocates sysmem via NvRmAllocMemory64(0x3e, 0x1010/0x2010).
+         NV_MEMORY_ALLOCATION_PARAMS *m = (NV_MEMORY_ALLOCATION_PARAMS *)k;
+-        m->address = NvP64_NULL;
++        if (m->size == 0) { IOFree(k, sz); return NV_ERR_INVALID_ARGUMENT; }
++        void *kva = nullptr;
++        NvU64 limit = m->size - 1;
++        // 0x1010 = NONCONTIGUOUS | LOCATION_PCI | COHERENCY_CACHED; fallback 0x2010 = WRITE_COMBINE.
++        st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, 0x003e, 0x1010u, &kva, &limit);
++        if (st != NV_OK) {
++            kva = nullptr; limit = m->size - 1;
++            st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, 0x003e, 0x2010u, &kva, &limit);
++        }
++        if (st == NV_OK) {
++            m->limit = limit;
++            m->size = limit + 1;
++            m->address = NvP64_NULL;
++        }
++    } else if ((p->hClass == 0x0040 || p->hClass == 0x50a0) && sz == 128) {
++        // NV01_MEMORY_LOCAL_USER (0x40) & NV50_MEMORY_VIRTUAL (0x50a0): translate to 387 NvRmVidHeapControl(ALLOC_SIZE).
++        NV_MEMORY_ALLOCATION_PARAMS *m = (NV_MEMORY_ALLOCATION_PARAMS *)k;
++        Nvos32Legacy387 vh = {};
++        vh.hRoot = p->hRoot;
++        vh.hObjectParent = p->hObjectParent;
++        vh.function = NVOS32_FUNCTION_ALLOC_SIZE;
++        vh.hVASpace = m->hVASpace;
++        vh.data.AllocSize.owner = m->owner ? m->owner : p->hRoot;
++        vh.data.AllocSize.hMemory = p->hObjectNew;
++        vh.data.AllocSize.type = m->type;
++        vh.data.AllocSize.flags = m->flags | NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED;
++        if (p->hClass == 0x50a0)
++            vh.data.AllocSize.flags |= NVOS32_ALLOC_FLAGS_VIRTUAL;
++        vh.data.AllocSize.height = m->height;
++        vh.data.AllocSize.pitch = m->pitch;
++        vh.data.AllocSize.attr = m->attr;
++        vh.data.AllocSize.width = m->width;
++        vh.data.AllocSize.format = m->format;
++        vh.data.AllocSize.comprCovg = m->comprCovg;
++        vh.data.AllocSize.zcullCovg = m->zcullCovg;
++        vh.data.AllocSize.size = m->size;
++        vh.data.AllocSize.alignment = m->alignment;
++        vh.data.AllocSize.offset = m->offset;
++        vh.data.AllocSize.rangeBegin = m->rangeLo;
++        vh.data.AllocSize.rangeEnd = m->rangeHi;
++        vh.data.AllocSize.attr2 = m->attr2;
++        vh.data.AllocSize.ctagOffset = m->ctagOffset;
++        st = NvRmVidHeapControl(&vh);
++        if (st == NV_OK && vh.status != NV_OK) st = vh.status;
++        if (st == NV_OK) {
++            m->size = vh.data.AllocSize.size;
++            m->offset = vh.data.AllocSize.offset;
++            m->limit = vh.data.AllocSize.limit;
++            m->attr = vh.data.AllocSize.attr;
++            m->attr2 = vh.data.AllocSize.attr2;
++            m->pitch = vh.data.AllocSize.pitch;
++            m->format = vh.data.AllocSize.format;
++            m->comprCovg = vh.data.AllocSize.comprCovg;
++            m->zcullCovg = vh.data.AllocSize.zcullCovg;
++            m->address = NvP64_NULL;
++        }
++    } else {
++        // Fields that are addresses or kernel-only in these blocks are cleared, so nothing user-chosen is used as one.
++        if (sz == 376) {   // channel: the memory descriptors after the handles are physical placements for kernel use
++            NV_CHANNEL_ALLOC_PARAMS *c = (NV_CHANNEL_ALLOC_PARAMS *)k;
++            bzero(&c->instanceMem, sizeof c->instanceMem); bzero(&c->userdMem, sizeof c->userdMem);
++            bzero(&c->ramfcMem, sizeof c->ramfcMem); bzero(&c->mthdbufMem, sizeof c->mthdbufMem);
++            bzero(&c->errorNotifierMem, sizeof c->errorNotifierMem);
++            bzero(&c->eccErrorNotifierMem, sizeof c->eccErrorNotifierMem);
++            c->internalFlags = 0;
++            NvU32 fl = c->flags;
++            if (!nvrml_channel_admit(fUid, gChanValve, &fl)) { IOFree(k, sz); return NV_ERR_INSUFFICIENT_PERMISSIONS; }
++            c->flags = fl;
++        } else if (sz == 128) {
++            NV_MEMORY_ALLOCATION_PARAMS *m = (NV_MEMORY_ALLOCATION_PARAMS *)k;
++            m->address = NvP64_NULL;
++        }
++        st = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, k);
+     }
+-    NV_STATUS st = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, k);
+     if (st == NV_OK) { recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass); copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz); }
+     IOFree(k, sz);
+     return st;
+@@ -604,13 +790,22 @@ NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
+     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(ua, len, kIODirectionInOut, fTask);
+     if (!md) return NV_ERR_NO_MEMORY;
+     if (md->prepare() != kIOReturnSuccess) { md->release(); return NV_ERR_INVALID_ADDRESS; }
+-    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+-    if (!map) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+-    void *kva = (void *)map->getVirtualAddress();
+-    NvU64 limit = p->limit;
+-    NV_STATUS st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, p->flags, &kva, &limit);
+-    if (st != NV_OK) { map->release(); md->complete(); md->release(); return st; }
+-    *slot = HostMem{ p->hRoot, p->hObjectNew, md, map };
++    // 387 macOS RM binds IOMemoryDescriptor* via NvRmVidHeapControl(NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR = 0x1b, type = 8).
++    Nvos32Legacy387 vh = {};
++    vh.hRoot = p->hRoot;
++    vh.hObjectParent = p->hObjectParent;
++    vh.function = NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR;
++    vh.data.AllocOsDesc.hMemory = p->hObjectNew;
++    vh.data.AllocOsDesc.type = NVOS32_TYPE_IMAGE;
++    vh.data.AllocOsDesc.flags = 0x02004000u;        // exact 387 GeForceWeb nvSysMemory::AllocPhysHandle flags
++    vh.data.AllocOsDesc.attr = 0x0a000000u;         // LOCATION_PCI | PHYSICALITY_NONCONTIGUOUS
++    vh.data.AllocOsDesc.descriptorType = 8u;        // macOS IOMemoryDescriptor *
++    vh.data.AllocOsDesc.descriptor = NV_PTR_TO_NvP64(md);
++    vh.data.AllocOsDesc.limit = p->limit;
++    NV_STATUS st = NvRmVidHeapControl(&vh);
++    if (st == NV_OK && vh.status != NV_OK) st = vh.status;
++    if (st != NV_OK) { md->complete(); md->release(); return st; }
++    *slot = HostMem{ p->hRoot, p->hObjectNew, md, nullptr };
+     recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
+     return NV_OK;
+ }
+@@ -642,20 +837,56 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
+     void *kva = nullptr;
+     NV_STATUS st = NvRmMapMemory(p->hClient, p->hDevice, p->hMemory, p->offset, p->length, &kva, p->flags);
+     if (st != NV_OK) return st;
+-    IOAddressRange r[kMaxRanges];
+-    UInt32 n = 0;
+     const uintptr_t base = (uintptr_t)kva & ~(uintptr_t)PAGE_MASK;
+     const NvU64 off = (uintptr_t)kva & PAGE_MASK, len = round_page(p->length + off);
++    if (len < p->length || len > (1ULL << 32)) {
++        NvRmUnmapMemory(p->hClient, p->hDevice, p->hMemory, kva, 0);
++        return NV_ERR_INVALID_ARGUMENT;
++    }
++    // Pass 1: count coalesced physical ranges (contiguous BAR1 VRAM stays 1 range; scattered sysmem gets exact count).
++    UInt32 nNeed = 0;
++    NvU64 prevEnd = 0;
++    bool physOk = true;
++    for (NvU64 o = 0; o < len; o += PAGE_SIZE) {
++        ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(base + o));
++        if (!pn) { physOk = false; break; }
++        NvU64 pa = ptoa_64(pn);
++        if (nNeed && prevEnd == pa) {
++            prevEnd += PAGE_SIZE;
++        } else {
++            if (nNeed >= kMaxMapRanges) { physOk = false; break; }
++            nNeed++;
++            prevEnd = pa + PAGE_SIZE;
++        }
++    }
++    if (!physOk || nNeed == 0) {
++        LOG("mapMemory failed phys walk: hMem=0x%x len=0x%llx nNeed=%u", (unsigned)p->hMemory, (unsigned long long)len, (unsigned)nNeed);
++        NvRmUnmapMemory(p->hClient, p->hDevice, p->hMemory, kva, 0);
++        return NV_ERR_INVALID_ADDRESS;
++    }
++    IOAddressRange stackR[kStackRanges];
++    IOAddressRange *r = stackR;
++    size_t rBytes = 0;
++    if (nNeed > kStackRanges) {
++        rBytes = (size_t)nNeed * sizeof(IOAddressRange);
++        r = (IOAddressRange *)IOMalloc(rBytes);
++        if (!r) {
++            NvRmUnmapMemory(p->hClient, p->hDevice, p->hMemory, kva, 0);
++            return NV_ERR_NO_MEMORY;
++        }
++    }
++    UInt32 n = 0;
+     for (NvU64 o = 0; o < len; o += PAGE_SIZE) {
+         ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(base + o));
+         if (!pn) { n = 0; break; }
+         NvU64 pa = ptoa_64(pn);
+         if (n && r[n - 1].address + r[n - 1].length == pa) r[n - 1].length += PAGE_SIZE;
+-        else if (n < kMaxRanges) r[n++] = IOAddressRange{ pa, PAGE_SIZE };
++        else if (n < nNeed) r[n++] = IOAddressRange{ pa, PAGE_SIZE };
+         else { n = 0; break; }
+     }
+     IOMemoryDescriptor *md = n ? IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryMapperNone, nullptr)
+                                : nullptr;
++    if (rBytes) IOFree(r, rBytes);
+     IOMemoryMap *umap = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | cachingOf(p->flags)) : nullptr;
+     if (!umap) {
+         if (md) md->release();
+@@ -710,7 +941,7 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
+         ci->pci_info.slot = d->getDeviceNumber(); ci->pci_info.function = d->getFunctionNumber();
+         ci->pci_info.vendor_id = d->configRead16(kIOPCIConfigVendorID);
+         ci->pci_info.device_id = d->configRead16(kIOPCIConfigDeviceID);
+-        ci->gpu_id = (NvU32)((ci->pci_info.bus << 8) | (ci->pci_info.slot << 3) | ci->pci_info.function);
++        ci->gpu_id = fOwner->fHaveGpuId ? fOwner->fGpuId : (NvU32)((ci->pci_info.bus << 8) | ci->pci_info.slot);
+         break;
+     }
+     case NV_ESC_REGISTER_FD:
+@@ -741,8 +972,11 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
+         // if the free then fails: losing a mapping is safe, a mapping that outlives its pages is not.
+         const bool wide = p->hObjectOld == p->hRoot || !isLeaf(p->hRoot, p->hObjectOld);
+         releaseMaps(p->hRoot, wide ? 0 : p->hObjectOld);
++        NvU32 parent = p->hObjectParent;
++        if (!parent && p->hObjectOld != p->hRoot) parent = parentOf(p->hRoot, p->hObjectOld);
++        if (!parent) parent = p->hRoot;
++        p->status = NvRmFree(p->hRoot, parent, p->hObjectOld);
+         releaseHostMem(p->hRoot, wide ? 0 : p->hObjectOld);
+-        p->status = NvRmFree(p->hRoot, p->hObjectParent, p->hObjectOld);
+         if (p->status == NV_OK) {
+             if (p->hObjectOld == p->hRoot) { dropObjs(p->hRoot, 0); dropClient(p->hRoot); }
+             else dropObjs(p->hRoot, p->hObjectOld);

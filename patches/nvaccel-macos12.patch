@@ -1,0 +1,599 @@
+diff --git a/build/legacy/gen_era_headers.py b/build/legacy/gen_era_headers.py
+index e188011..1fccf27 100644
+--- a/build/legacy/gen_era_headers.py
++++ b/build/legacy/gen_era_headers.py
+@@ -79,12 +79,15 @@ PLAN = [("IOAccelMemory", "OSObject", ["IOAccelMemory"], "iofam/IOAccelMemory.h"
+         ("IOAccelSubmitter2", "IOUserClient", ["IOAccelSubmitter2"], "iofam/IOAccelSubmitter2.h"), ("IOAccelContext2", "IOAccelSubmitter2", ["IOAccelContext2"], "iofam/IOAccelContext2.h"),
+         ("IOAccelGLContext2", "IOAccelContext2", ["IOAccelGLContext2"], "iofam/IOAccelGLContext2.h"), ("IOAccel2DContext2", "IOAccelContext2", ["IOAccel2DContext2"], "iofam/IOAccel2DContext2.h"),
+         ("IOAccelCLContext2", "IOAccelContext2", ["IOAccelCLContext2"], "iofam/IOAccelCLContext2.h"), ("IOAccelVideoContext2", "IOAccelContext2", ["IOAccelVideoContext2"], "iofam/IOAccelVideoContext2.h"),
+-        ("IOAccelSurface2", "IOUserClient", ["IOAccelSurface", "IOAccelLegacySurface"], "iofam/IOAccelSurface.h"),
+-        ("IOAccelDisplayPipe2", "IOService", ["IOAccelDisplayPipe", "IOAccelLegacyDisplayPipe"], "iofam/IOAccelDisplayPipe.h"),
+-        ("IOAccelDisplayMachine2", "IOService", ["IOAccelDisplayMachine", "IOAccelLegacyDisplayMachine"], "iofam/IOAccelDisplayMachine.h"),
++        ("IOAccelSurface", "IOUserClient", ["IOAccelSurface"], "iofam/IOAccelSurface.h"),
++        ("IOAccelLegacySurface", "IOAccelSurface", ["IOAccelLegacySurface"], "iofam/IOAccelLegacySurface.h"),
++        ("IOAccelDisplayPipe", "IOService", ["IOAccelDisplayPipe"], "iofam/IOAccelDisplayPipe.h"),
++        ("IOAccelLegacyDisplayPipe", "IOAccelDisplayPipe", ["IOAccelLegacyDisplayPipe"], "iofam/IOAccelLegacyDisplayPipe.h"),
++        ("IOAccelDisplayMachine", "IOService", ["IOAccelDisplayMachine"], "iofam/IOAccelDisplayMachine.h"),
++        ("IOAccelLegacyDisplayMachine", "IOAccelDisplayMachine", ["IOAccelLegacyDisplayMachine"], "iofam/IOAccelLegacyDisplayMachine.h"),
+         ("IOAccelDevice2", "IOUserClient", ["IOAccelDevice2"], "re/IOAccelDevice2.h"), ("IOAccelSharedUserClient2", "IOUserClient", ["IOAccelSharedUserClient2"], "re/IOAccelSharedUserClient2.h"),
+         ("IOGraphicsAccelerator2", "IOAccelerator", ["IOGraphicsAccelerator2"], "re/IOGraphicsAccelerator2.h")]
+-EMPTY = {"iofam/IOAccelLegacySurface.h": "IOAccelSurface.h", "iofam/IOAccelLegacyDisplayPipe.h": "IOAccelDisplayPipe.h", "iofam/IOAccelLegacyDisplayMachine.h": "IOAccelDisplayMachine.h"}
++EMPTY = {}
+ tables = dict(kern); tables.update({k: v for k, v in named.items()})
+ def mname(n):
+     m = re.match(r"__ZNK?(\d+)", n)
+@@ -137,7 +140,10 @@ BUILTIN = set("unsigned int long short char bool void const signed float double
+ fwd = set(); bodies = {}; report = []; emitted = {}; inlined = []
+ # Return types the newer headers cannot supply, read from Apple's vendor drivers of the release (what the method
+ # leaves in the return register and how the family's callers use it).
+-RET_KNOWN = {("canTmpAlloc", "unsignedint", False): "bool"}   # Apple's NVIDIA surface returns the constant 1; callers store and test %al
++RET_KNOWN = {
++    ("canTmpAlloc", "unsignedint", False): "bool",   # Apple's NVIDIA surface returns the constant 1; callers store and test %al
++    ("resourceTypeForIOSurface", "IOSurface*", False): "unsigned int",   # macOS 12 IOGraphicsAccelerator2 override returns resource type flags
++}
+ RENAMED = [("IOAccelSurface2", "IOAccelSurface"), ("IOAccelDisplayPipe2", "IOAccelDisplayPipe"), ("IOAccelDisplayMachine2", "IOAccelDisplayMachine")]
+ def old_spelling(a):
+     for n_, o_ in RENAMED: a = re.sub(r"\b%s\b" % n_, o_, a)
+@@ -283,6 +289,8 @@ for d in ("iofam", "re"):
+             # same for the swap request: these releases name the enum in the method's signature
+             assert "typedef unsigned int eDoSwap;" in t, "swap request type not found in the shared types header"
+             t = t.replace("typedef unsigned int eDoSwap;", "enum eDoSwap : unsigned int { kDoSwapNone = 0 };")
++            t = t.replace("typedef unsigned int eIOAccelSurfaceShapeBits;", "enum eIOAccelSurfaceShapeBits : unsigned int { kIOAccelSurfaceShapeNone = 0 };")
++            t = t.replace("typedef unsigned int eLockType;", "enum eLockType : unsigned int { kLockTypeNone = 0 };")
+             t += "\n// names only this release's tables use\n" + "".join(f"class {x};\n" for x in extra) + "class IOAccelSurface2;\nclass IOAccelDisplayPipe2;\nclass IOAccelDisplayMachine2;\n"
+         open(os.path.join(out, p), "w").write(t); written += 1
+ print(f"era {era}: {written} headers written to {out}")
+diff --git a/kexts/NVRM/accel/nvaccel_stubs.h b/kexts/NVRM/accel/nvaccel_stubs.h
+index bbe6f85..7a83674 100644
+--- a/kexts/NVRM/accel/nvaccel_stubs.h
++++ b/kexts/NVRM/accel/nvaccel_stubs.h
+@@ -117,13 +117,10 @@ class NVSurface : public IOAccelLegacySurface {
+     OSDeclareDefaultStructors(NVSurface)
+     NM_TAHOE_FWD(NVSurface)
+ public:
+-#if defined(NM_ERA) && NM_ERA < 1015
+-    // macOS 10.13 and 10.14: one surface class, with these two where the newer family has the sync command and a pad.
+-    // canTmpAlloc answers 1, as Apple's own NVIDIA surface does on these releases.
++#if defined(NM_ERA) && NM_ERA <= 1200
++    // macOS 10.13..12.x (regenerated family headers): exact named pure slots on IOAccelLegacySurface.
+     void submitSwapFlush(IOAccelEvent* a0, IOAccelResource2* a1, IOAccelResource2* a2, IOAccelSwapFlushRec const* a3, unsigned int a4, unsigned int a5, unsigned int a6, IOAccelBounds const* a7) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::submitSwapFlush"); }
+     bool canTmpAlloc(unsigned int a0) APPLE_KEXT_OVERRIDE { return true; }
+-    // The family keeps these two to itself on these releases (not exported), so a vendor surface supplies its own,
+-    // as every Apple vendor driver of the time does.
+     void submitCopyForward(IOAccelEvent* a0, unsigned int a1, IOAccelResource2* a2, IOAccelResource2* a3, IOAccelBounds const* a4, unsigned int a5) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::submitCopyForward"); }
+     void submitUpdate(unsigned int a0, IOAccelBounds* a1, unsigned int a2) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::submitUpdate"); }
+ #else
+@@ -188,7 +185,7 @@ class NVGLContext : public IOAccelGLContext2 {
+     OSDeclareDefaultStructors(NVGLContext)
+     NM_TAHOE_FWD(NVGLContext)
+ public:
+-#if defined(NM_ERA) && NM_ERA < 1015
++#if defined(NM_ERA) && NM_ERA <= 1200
+     // the same four pure slots, under the names the 10.14 vendor drivers give them
+     void addDrawableToChannel(IOAccelDrawable2* a0) APPLE_KEXT_OVERRIDE { ALOG("NVGLContext::addDrawableToChannel"); }
+     void removeDrawableFromChannel(IOAccelDrawable2* a0) APPLE_KEXT_OVERRIDE { ALOG("NVGLContext::removeDrawableFromChannel"); }
+@@ -207,7 +204,7 @@ class NV2DContext : public IOAccel2DContext2 {
+     OSDeclareDefaultStructors(NV2DContext)
+     NM_TAHOE_FWD(NV2DContext)
+ public:
+-#if defined(NM_ERA) && NM_ERA < 1015
++#if defined(NM_ERA) && NM_ERA <= 1200
+     void blitCopy(IOAccelEvent* a0, IOAccelResource2* a1, IOAccelResource2* a2, IOAccel2DBlitRectStruc* a3, unsigned int a4) APPLE_KEXT_OVERRIDE { ALOG("NV2DContext::blitCopy"); }
+     void blitFill(IOAccelEvent* a0, unsigned int a1, IOAccelResource2* a2, IOAccel2DBlitRectStruc* a3, unsigned int a4) APPLE_KEXT_OVERRIDE { ALOG("NV2DContext::blitFill"); }
+ #else
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index e119c32..21ee7f1 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -26,6 +26,7 @@
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/graphics/IOFramebuffer.h>
+ #include "IOAccelerator.h"
+ #include "IOGraphicsAccelerator2.h"
+ #include "IOAccelEventMachineFast2.h"
+@@ -138,7 +139,7 @@ static int gNvAccelArmed = 0;
+ static int gNvHeadless = 0;
+ static unsigned gNmFlatSkip = 0;   // boot-arg nmflatskip=<n>: frames of one flat colour held back, at most n in a row (0 = off)
+ static SInt64 gCntFlatHeld;
+-static struct nmh_flat gFlat[5];
++static struct nmh_flat gFlat[6];
+ static int gNmHybridP2P = 0;   // boot-arg nmhybridp2p (nm_hybrid_p2p.h): 0 off, 1 known-good host bridges, 2 forced; default off
+ static int gNmHybrid = 0;   // boot-arg nmhybrid (nm_hybrid.h): 0 off, 1 copy, 2 import; default off
+ #ifdef NMX_ACCEL
+@@ -150,7 +151,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTL
+ #endif
+ // 4 NVIDIA heads (nvfbheads=4) + 1 for an Intel built-in panel (NMIntelFB, IOFBDependentIndex 4): WindowServer composites
+ // that panel on the NVIDIA card and the display-pipe copy path below writes each frame into the Intel scan-out surface.
+-static const unsigned kNvMaxFB = 5;
++static const unsigned kNvMaxFB = 6;
+ static unsigned gNvHeadsPublished = 0, gNvHeadsRegistered = 0;
+ static unsigned gNvHeadsPiped = 0;
+ // The Intel built-in panel (head 4) joins only when this is 1. Off by default while the path is proven: a write at run
+@@ -186,15 +187,39 @@ public:
+ };
+ OSDefineMetaClassAndStructors(NVEventMachine, IOAccelEventMachineFast2)
+ static void (*gEnableAccel)(const char *why) = nullptr;
++static void (*gBumpLegacyScanGen)(void) = nullptr;
+ static int gNvScanout = 0;
+ static int gNvAperture = 0;
++static int gNvIop = 0;
++static bool nvaccelNoDm(void) {
++    static int v = -1;
++    if (v < 0) { int x = 0; v = PE_parse_boot_argn("-nvaccelnodm", &x, sizeof x) ? 1 : 0; }
++    return v == 1;
++}
++static bool nvaccelLegacyIopEnabled(void) {
++    static int v = -1;
++    if (v < 0) { int x = 0; v = PE_parse_boot_argn("-nvaccelnolegacyiop", &x, sizeof x) ? 0 : 1; }
++    return v == 1;
++}
+ class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
+     OSDeclareDefaultStructors(NVDisplayMachine)
+     NM_TAHOE_FWD(NVDisplayMachine)
+ public:
+-    bool displayModeWillChange() APPLE_KEXT_OVERRIDE { ALOG("DM displayModeWillChange"); return true; }
++    bool start(IOPCIDevice *pci) APPLE_KEXT_OVERRIDE {
++        if (nvaccelNoDm()) {
++            ALOG("DM start skipped (-nvaccelnodm)");
++            return true;
++        }
++        return IOAccelLegacyDisplayMachine::start(pci);
++    }
++    bool displayModeWillChange() APPLE_KEXT_OVERRIDE {
++        ALOG("DM displayModeWillChange");
++        if (gBumpLegacyScanGen) gBumpLegacyScanGen();
++        return true;
++    }
+     bool displayModeDidChange() APPLE_KEXT_OVERRIDE {
+         ALOG("DM displayModeDidChange -> true");
++        if (gBumpLegacyScanGen) gBumpLegacyScanGen();
+         if (gEnableAccel) gEnableAccel("displayModeDidChange");
+         return true;
+     }
+@@ -202,13 +227,21 @@ public:
+ OSDefineMetaClassAndStructors(NVDisplayMachine, IOAccelLegacyDisplayMachine)
+ #define NV_PRIVATE_VA_BASE  0x800000000000ull
+ #define NV_PRIVATE_VA_SIZE  0x000010000000ull
++static void nvAccelHybridInvalidateAll(void);
+ class NVTask : public IOAccelTask {
+     OSDeclareDefaultStructors(NVTask)
+     NM_TAHOE_FWD(NVTask)
+ public:
+     IORangeAllocator *fVa = nullptr;
+     unsigned fAllocLogged = 0, fPrivate = 0;
++    bool fLegacyNvda = false;
+     unsigned long long allocate(const IOAccelMemoryMap *map) APPLE_KEXT_OVERRIDE {
++        if (fLegacyNvda) {
++            const uint32_t ri = map ? *(const volatile uint32_t *)((const uint8_t *)map + 0x78) : 0u;
++            if (ri < 16 && *(IORangeAllocator *const *)((const uint8_t *)this + 360 + 8 * ri))
++                return IOAccelTask::allocate(map);
++            return 0;
++        }
+         const unsigned long long len = map ? ((IOAccelMemoryMap *)map)->getLength() : 0;
+         const unsigned long long align = map ? *(const volatile unsigned long long *)((const unsigned char *)map + 0x80) : 0;
+         unsigned long long got = nvAccelGpuVaAlloc((IOAccelMemoryMap *)map, len, align);
+@@ -217,6 +250,12 @@ public:
+         return got;
+     }
+     void deallocate(const IOAccelMemoryMap *map, unsigned long long addr) APPLE_KEXT_OVERRIDE {
++        if (fLegacyNvda) {
++            const uint32_t ri = map ? *(const volatile uint32_t *)((const uint8_t *)map + 0x78) : 0u;
++            if (addr && ri < 16 && *(IORangeAllocator *const *)((const uint8_t *)this + 360 + 8 * ri))
++                IOAccelTask::deallocate(map, addr);
++            return;
++        }
+         (void)addr;
+         nvAccelGpuVaFree((IOAccelMemoryMap *)map);
+     }
+@@ -265,6 +304,42 @@ static bool nvaccelMultiGpu(void)
+     if (on < 0) { uint32_t v = 0; on = (PE_parse_boot_argn("nvmultigpu", &v, sizeof v) && v) ? 1 : 0; }
+     return on == 1;
+ }
++static SInt64 gCntNvdcCaps = 0;
++static int    gNvdcPresentmentMask = 0x20;   // bit 5 (0x20) = AGDC 0x711 type 0x10 (NVK5_CAP_PLANESCALER)
++static SInt32 gNvdcShimLogs = 0;
++static bool nvaccelLegacyShimDisabled(void)
++{
++    int v = 0;
++    return PE_parse_boot_argn("-nvaccelnoshim", &v, sizeof v) != 0;
++}
++
++// 387 legacy NVDC (AppleGraphicsDeviceControl in NVDAResmanWeb) ALREADY implements AGDC 0x711 type 0x10
++// (NVK5_CAP_PLANESCALER), but gates it on GFX0->childFromName("nvAccelerator", gIOServicePlane) having
++// property "NVDA,NVPresentment-version" >= 0x11 and answering callPlatformFunction("kNVPresentmentCapsSupport").
++// Attaching this lightweight IOService child (without registerService) satisfies NVDC/NVDA cleanly without
++// renaming NVAccel or confusing GPUWrangler/Metal.
++class NVPresentmentShim : public IOService {
++    OSDeclareDefaultStructors(NVPresentmentShim)
++public:
++    using IOService::callPlatformFunction;
++    virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE {
++        if (fn && fn->isEqualTo("kNVPresentmentCapsSupport")) {
++            const uint64_t mask = (uint64_t)(unsigned int)gNvdcPresentmentMask;
++            if (p1) *(uint64_t *)p1 = mask;
++            if (p2) *(uint32_t *)p2 = 0;
++            const SInt64 n = OSAddAtomic64(1, &gCntNvdcCaps) + 1;
++            if (OSIncrementAtomic(&gNvdcShimLogs) < 8)
++                ALOG("nvdc-shim: kNVPresentmentCapsSupport -> caps=0x%llx (call #%lld, p2=%p)",
++                     (unsigned long long)mask, (long long)n, p2);
++            return kIOReturnSuccess;
++        }
++        if (fn && OSIncrementAtomic(&gNvdcShimLogs) < 16)
++            ALOG("nvdc-shim: unhandled callPlatformFunction(%s) -> Unsupported", fn->getCStringNoCopy());
++        return kIOReturnUnsupported;
++    }
++};
++OSDefineMetaClassAndStructors(NVPresentmentShim, IOService)
++
+ class NVAccel;
+ struct NVAccelStartScope {   // releases the start gate on every way out of start()
+     bool multi; bool started;
+@@ -288,8 +363,14 @@ public:
+             fRanges[i] = IORangeAllocator::withRange(1ULL << 40, 4096);
+             if (fRanges[i]) fRanges[i]->allocateRange(0, 0x100000);
+         }
+-        NVTask *t = OSTypeAlloc(NVTask); bool ok = t && t->init(this, 1, fRanges);
++        NVTask *t = OSTypeAlloc(NVTask);
++        if (t) t->fLegacyNvda = fLegacyNvda;
++        bool ok = t && t->init(this, fLegacyNvda ? 16 : 1, fRanges);
+         ALOG("%s -> %p init=%d", who, t, ok); if (t && !ok) { t->release(); t = nullptr; } return t; }
++    unsigned int resourceTypeForIOSurface(IOSurface *s) APPLE_KEXT_OVERRIDE {
++        if (fLegacyNvda) return 0x80u;
++        return IOGraphicsAccelerator2::resourceTypeForIOSurface(s);
++    }
+     OSObject *createUserGPUTask() APPLE_KEXT_OVERRIDE { return newGPUTask("createUserGPUTask"); }
+     void populateAccelConfig(IOAccelConfig *c) APPLE_KEXT_OVERRIDE {
+         uint8_t *p = reinterpret_cast<uint8_t *>(c);
+@@ -503,7 +584,7 @@ public:
+         if (!it) return;
+         while (OSObject *o = it->getNextObject()) {
+             IOService *s = OSDynamicCast(IOService, o);
+-            if (!s || s->metaCast("NVRMNVDAFramebuffer")) continue;
++            if (!s || s->metaCast("NVRMNVDAFramebuffer") || s->metaCast("NVDA")) continue;
+             strlcpy(owner, s->getMetaClass()->getClassName(), len);
+             // the Intel panel driver publishes as a head of this accelerator, so it is not another GPU's desktop here
+             if (s->metaCast("NMIntelFB")) break;
+@@ -561,7 +642,7 @@ public:
+             char owner[64] = "none found";
+             bool other = false;
+             headlessDisplayOwner(owner, sizeof owner, &other);
+-            const bool early = other && headlessNoDisplayHere();
++            const bool early = other && (headlessNoDisplayHere() || me->fHeadlessWaited >= 10);
+             if (!early && me->fHeadlessWaited < me->fHeadlessDeadlineSec) {
+                 uint64_t when = 0;
+                 clock_interval_to_deadline(kHeadlessPollSec, kSecondScale, &when);
+@@ -727,9 +808,118 @@ public:
+         if (!fn) return kIOReturnNoMemory;
+         return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+     }
++    struct NVLegacyScanout {
++        IOService        *fb;
++        IODisplayModeID   mode;
++        IOIndex           depth;
++        IOPhysicalAddress phys;
++        IOByteCount       len;
++        IOMemoryMap      *map;
++        uint32_t          width;
++        uint32_t          height;
++        uint32_t          pitch;
++        SInt32            gen;
++        uint32_t          logged;
++    };
++    NVLegacyScanout fLegacyScan[kNvMaxFB] = {};
++    volatile SInt32 fLegacyScanGen = 1;
++    bool fLegacyNvda = false;
++    NVPresentmentShim *fPresentmentShim = nullptr;
++    static void bumpLegacyScanGenHook(void) {
++        if (gAccel) {
++            OSIncrementAtomic(&gAccel->fLegacyScanGen);
++            nvAccelHybridInvalidateAll();
++        }
++    }
++    void releaseLegacyScanouts() {
++        for (unsigned i = 0; i < kNvMaxFB; i++) {
++            if (fLegacyScan[i].map) { fLegacyScan[i].map->release(); fLegacyScan[i].map = nullptr; }
++            fLegacyScan[i].fb = nullptr;
++            fLegacyScan[i].phys = 0; fLegacyScan[i].len = 0;
++            fLegacyScan[i].width = 0; fLegacyScan[i].height = 0; fLegacyScan[i].pitch = 0;
++        }
++    }
++    IOReturn askLegacyNvdaScanout(struct NVRMVramRequest *r, IOService *fb) {
++        IOFramebuffer *iofb = OSDynamicCast(IOFramebuffer, fb);
++        if (!iofb) return kIOReturnNotAttached;
++        unsigned h = 0;
++        if (OSNumber *num = OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex")))
++            h = num->unsigned32BitValue();
++        if (h >= kNvMaxFB) return kIOReturnBadArgument;
++        NVLegacyScanout *sc = &fLegacyScan[h];
++        const SInt32 curGen = OSAddAtomic(0, &fLegacyScanGen);
++        IODisplayModeID mode = 0;
++        IOIndex depth = 0;
++        if (iofb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess)
++            return kIOReturnNotReady;
++        if (sc->map && sc->fb == fb && sc->gen == curGen && sc->mode == mode && sc->depth == depth
++            && sc->width && sc->height && sc->pitch >= 4u * sc->width) {
++            r->width      = sc->width;
++            r->height     = sc->height;
++            r->pitch      = sc->pitch;
++            r->phys       = (NvU64)sc->phys;
++            r->kva        = (void *)sc->map->getVirtualAddress();
++            r->actualSize = (NvU64)sc->len;
++            r->flags      = 0;
++            return kIOReturnSuccess;
++        }
++        IOPixelInformation pi;
++        bzero(&pi, sizeof pi);
++        if (iofb->getPixelInformation(mode, depth, kIOFBSystemAperture, &pi) != kIOReturnSuccess)
++            return kIOReturnNotReady;
++        if (!pi.activeWidth || !pi.activeHeight || pi.bytesPerRow < 4u * pi.activeWidth)
++            return kIOReturnNotReady;
++        const IOByteCount need = (IOByteCount)pi.activeHeight * (IOByteCount)pi.bytesPerRow;
++        IODeviceMemory *ap = iofb->getApertureRange(kIOFBSystemAperture);
++        if (!ap) return kIOReturnNoMemory;
++        const IOPhysicalAddress phys = ap->getPhysicalAddress();
++        const IOByteCount apLen = ap->getLength();
++        if (!phys || apLen < need) {
++            ap->release();
++            return kIOReturnNoMemory;
++        }
++        if (sc->map && sc->phys == phys && sc->len >= need) {
++            ap->release();
++        } else {
++            if (sc->map) { sc->map->release(); sc->map = nullptr; }
++            IOMemoryMap *mm = ap->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache, 0, need);
++            if (!mm) mm = ap->map(kIOMapWriteCombineCache);
++            if (!mm) mm = ap->map(kIOMapInhibitCache);
++            ap->release();
++            if (!mm || mm->getLength() < need) {
++                if (mm) mm->release();
++                return kIOReturnNoMemory;
++            }
++            sc->map  = mm;
++            sc->phys = phys;
++            sc->len  = mm->getLength();
++        }
++        sc->fb     = fb;
++        sc->mode   = mode;
++        sc->depth  = depth;
++        sc->width  = (uint32_t)pi.activeWidth;
++        sc->height = (uint32_t)pi.activeHeight;
++        sc->pitch  = (uint32_t)pi.bytesPerRow;
++        sc->gen    = curGen;
++        if (sc->logged < 4) {
++            sc->logged++;
++            ALOG("iop: 387 NVDA head %u scanout mapped: %ux%u pitch %u apPhys 0x%llx mapLen %llu kva %p (mode %d depth %d)",
++                 h, sc->width, sc->height, sc->pitch, (unsigned long long)sc->phys,
++                 (unsigned long long)sc->len, (void *)sc->map->getVirtualAddress(), (int)mode, (int)depth);
++        }
++        r->width      = sc->width;
++        r->height     = sc->height;
++        r->pitch      = sc->pitch;
++        r->phys       = (NvU64)sc->phys;
++        r->kva        = (void *)sc->map->getVirtualAddress();
++        r->actualSize = (NvU64)sc->len;
++        r->flags      = 0;
++        return kIOReturnSuccess;
++    }
+     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
+         if (!fb) fb = fFB;
+         if (!fb) return kIOReturnNotAttached;
++        if (fb->metaCast("NVDA")) return askLegacyNvdaScanout(r, fb);
+         if (!fSymScanout) fSymScanout = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_SCANOUT);
+         return fb->callPlatformFunction(fSymScanout, false, r, nullptr, nullptr, nullptr);
+     }
+@@ -740,6 +930,12 @@ public:
+         if (!fb) return nullptr;
+         for (unsigned i = 0; i < kNvMaxFB; i++)
+             if (fFBs[i] == fb) { if (idx) *idx = i; return fb; }
++        if (fb->metaCast("NVDA")) {
++            unsigned h = 0;
++            if (OSNumber *num = OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex")))
++                h = num->unsigned32BitValue();
++            if (h < kNvMaxFB) { if (idx) *idx = h; return fb; }
++        }
+         return nullptr;
+     }
+     IOService *fNVRM = nullptr;
+@@ -877,6 +1073,13 @@ public:
+             ALOG("NVRM owns %04x:%04x (waited %u ms) - starting", pci->configRead16(0x00), pci->configRead16(0x02), waited * 100);
+         }
+ #endif
++        const bool legacyNvda = (provider && provider->getProperty("NVDAType") && !nvaccelNoDm() && nvaccelLegacyIopEnabled());
++        if (legacyNvda) {
++            fLegacyNvda = true;
++            gNvScanout = 1;
++            gNvIop = 1;
++            ALOG("iop: 387 NVDA pre-start: fLegacyNvda=1 gNvScanout=1 gNvIop=1 (active DisplayPipe scanout + sysmem IOSurface)");
++        }
+         ALOG("start(%s): calling IOGraphicsAccelerator2::start — the family's own bring-up", provider ? provider->getName() : "?");
+         bool r = IOGraphicsAccelerator2::start(provider);
+         ALOG("IOGraphicsAccelerator2::start -> %d", r);
+@@ -891,9 +1094,47 @@ public:
+             // display GPU to a CGL renderer). Only added when nothing else has set them.
+             if (!getProperty("IOAccelRevision")) setProperty("IOAccelRevision", 2ULL, 32);
+             if (!getProperty("IOVARendererID")) setProperty("IOVARendererID", 0x01020000ULL | (gAccelTab.count() & 0xffff), 32);
++            if (provider && provider->getProperty("NVDAType") && !nvaccelNoDm() && nvaccelLegacyIopEnabled()) {
++                OSDictionary *caps = OSDictionary::withCapacity(2);
++                if (caps) {
++                    caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
++                    caps->setObject("TransactionsSupported", kOSBooleanTrue);
++                    setProperty("IOAccelDisplayPipeCapabilities", caps);
++                    caps->release();
++                }
++                gNvIop = 1;
++                int maskArg = 0;
++                if (PE_parse_boot_argn("nvaccel_nvdc_mask", &maskArg, sizeof maskArg))
++                    gNvdcPresentmentMask = maskArg;
++                IORegistryEntry *existingNvAcc = !nvaccelLegacyShimDisabled() ? provider->childFromPath("nvAccelerator", gIOServicePlane) : nullptr;
++                if (existingNvAcc) {
++                    existingNvAcc->release();
++                } else if (!nvaccelLegacyShimDisabled()) {
++                    NVPresentmentShim *shim = OSTypeAlloc(NVPresentmentShim);
++                    if (shim) {
++                        if (shim->init()) {
++                            shim->setName("nvAccelerator");
++                            uint32_t ver = 0x11;
++                            shim->setProperty("NVDA,NVPresentment-version", &ver, sizeof(ver));
++                            if (shim->attach(provider)) {
++                                shim->setName("nvAccelerator", gIOServicePlane);
++                                fPresentmentShim = shim;
++                                ALOG("iop: 387 NVDA presentment shim attached as GFX0/nvAccelerator (ver=0x%x, caps=0x%x)",
++                                     ver, (unsigned)gNvdcPresentmentMask);
++                            } else {
++                                ALOG("iop: 387 NVDA presentment shim attach(GFX0) failed");
++                                shim->release();
++                            }
++                        } else {
++                            shim->release();
++                        }
++                    }
++                }
++                ALOG("iop: 387 NVDA detected -- IOAccelDisplayPipeCapabilities published at start, gNvIop=1");
++            }
+             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
+             gAccelTab.add(this, scope.multi, provider->getProperty("nullmoth-auto-primary") == kOSBooleanTrue);
+-            gAccel = gAccelTab.primary(); gEnableAccel = &NVAccel::enableFromHook;
++            gAccel = gAccelTab.primary(); gEnableAccel = &NVAccel::enableFromHook; gBumpLegacyScanGen = &NVAccel::bumpLegacyScanGenHook;
+             publishPrimary();
+             scope.started = true;
+             for (unsigned i = 0; i < NV_CARRIERS; i++) {
+@@ -1149,6 +1390,12 @@ public:
+         ALOG("stop");
+         stopTemperature();
+         stopUtilization();
++        releaseLegacyScanouts();
++        if (fPresentmentShim) {
++            fPresentmentShim->detach(provider);
++            fPresentmentShim->release();
++            fPresentmentShim = nullptr;
++        }
+         gAccelTab.remove(this, nvaccelMultiGpu());   // a no-op without nvmultigpu=1
+         gAccel = gAccelTab.primary();
+         publishPrimary();
+@@ -1166,8 +1413,10 @@ NVAccelStartScope::~NVAccelStartScope() { nvrm_gate_leave(&NVAccel::gAccelGate,
+ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res)
+ {
+     if (!gNvScanout) {
+-        ALOG("NVDisplayPipe::initFramebufferResource(index %u): scanout gate CLOSED -- returning NULL, "
+-             "which is the family's own default (sysctl debug.nvaccelfb=3 opens it)", index);
++        static SInt32 gClosedLogs;
++        if (OSIncrementAtomic(&gClosedLogs) < 6)
++            ALOG("NVDisplayPipe::initFramebufferResource(index %u): scanout gate CLOSED -- returning NULL, "
++                 "which is the family's own default (sysctl debug.nvaccelfb=3 opens it)", index);
+         return nullptr;
+     }
+     NVAccel *a = NVAccel::resolve(fAccel);
+@@ -1419,7 +1668,7 @@ public:
+     OSObject  *getPlaneResource(unsigned int, unsigned int) const;
+ };
+ 
+-static int    gNvIop = 0;
++// gNvIop declared near top so NVAccel::start() can enable 387 NVDA display-pipe copy
+ static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
+ static SInt64 gCntIopOkHead[kNvMaxFB];
+ static SInt64 gCntIop30, gCntIopHalf;       // frames written to a 30-bit scanout; frames converted from half-float RGhA
+@@ -1525,7 +1774,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
+         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
+         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
+-    } else if (s && gNmFlatSkip && head < 5 && fb->metaCast("NVRMNVDAFramebuffer") && nvAccelFlatHeld(this, head, s)) {
++    } else if (s && gNmFlatSkip && head < kNvMaxFB && fb->metaCast("NVRMNVDAFramebuffer") && nvAccelFlatHeld(this, head, s)) {
+         // a frame of one flat colour, held back: the previous picture stays (nmflatskip)
+         OSAddAtomic64(1, &gCntFlatHeld);
+         return kIOReturnSuccess;
+@@ -1569,7 +1818,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     q.version = NVRM_VRAM_ABI_VERSION;
+     IOReturn ret = a->askFramebufferForScanout(&q, fb);
+     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+-    if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
++    const bool isLegacyNvda = fb->metaCast("NVDA") != nullptr;
++    if (w != q.width || h != q.height) {
++        if (!isLegacyNvda)
++            NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
++        static SInt32 gLegacyDimLogs;
++        if (OSIncrementAtomic(&gLegacyDimLogs) < 6)
++            ALOG("iop: 387 NVDA head %u geometry differs: source %ux%u vs scanout %ux%u -- copying overlap", head, w, h, q.width, q.height);
++        if (w > q.width) w = q.width;
++        if (h > q.height) h = q.height;
++    }
+ 
+     nvAccelIopHome(fb, head);
+     // The framebuffer says in the reply when its scanout is 30-bit (X2B10G10R10): a 10-bit mode set (NVRM_VRAM_SCANOUT_30BIT).
+@@ -1586,7 +1844,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         ownedDone = nvAccelHybridOwned(fb, head, src, w, h, pitch, from10, q.pitch);
+     if (ownedDone) {
+         OSAddAtomic64(1, &gCntHyOwned);
+-    } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
++    } else if (((gNmHybrid >= NMH_COPY && !q.phys) || isLegacyNvda) && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
+         && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
+         // another GPU's panel (nm_hybrid.h): store only the pixels that changed since the previous frame
+         struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
+@@ -1687,13 +1945,17 @@ NVACCEL_CNT(nvaccel_iop_ok_h1,        gCntIopOkHead[1],   "frames copied to head
+ NVACCEL_CNT(nvaccel_iop_ok_h2,        gCntIopOkHead[2],   "frames copied to head 2's panel");
+ NVACCEL_CNT(nvaccel_iop_ok_h3,        gCntIopOkHead[3],   "frames copied to head 3's panel");
+ NVACCEL_CNT(nvaccel_iop_ok_h4,        gCntIopOkHead[4],   "frames copied to head 4 (an Intel built-in panel, NMIntelFB)");
++NVACCEL_CNT(nvaccel_iop_ok_h5,        gCntIopOkHead[5],   "frames copied to head 5's panel");
++NVACCEL_CNT(nvaccel_nvdc_caps,        gCntNvdcCaps,       "387 NVDC/NVDA kNVPresentmentCapsSupport queries answered");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_nvdc_mask, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvdcPresentmentMask, 0,
++           "387 NVDC kNVPresentmentCapsSupport bitmask (default 0x20 = PlaneScaler)");
+ SYSCTL_UINT(_debug, OID_AUTO, nvaccel_heads_published, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvHeadsPublished, 0,
+             "bit i = head i's framebuffer has published to the accelerator");
+ SYSCTL_UINT(_debug, OID_AUTO, nvaccel_heads_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &gNvHeadsRegistered, 0,
+             "bit i = head i's framebuffer was handed to the display machine (found_framebuffer)");
+ SYSCTL_UINT(_debug, OID_AUTO, nvaccel_heads_piped, CTLFLAG_RD | CTLFLAG_LOCKED, &gNvHeadsPiped, 0,
+             "bit i = head i has a display pipe that drives ITS OWN framebuffer (pipe+0x98 read back)");
+-static_assert(kNvMaxFB == 5, "kNvMaxFB changed: add debug.nvaccel_iop_ok_h<i> for every new head");
++static_assert(kNvMaxFB == 6, "kNvMaxFB changed: add debug.nvaccel_iop_ok_h<i> for every new head");
+ NVACCEL_CNT(nvaccel_iop_fail,         gCntIopFail,        "K3: transactions refused (see the capped iop: log lines)");
+ NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with no plane (gamma/options only)");
+ NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
+@@ -1914,6 +2176,8 @@ static void nvaccelInstallSysctl(void)
+     sysctl_register_oid(&sysctl__debug_nmhybrid_words_skipped); sysctl_register_oid(&sysctl__debug_nmhybrid_flips);
+     sysctl_register_oid(&sysctl__debug_nmhybrid_import_fail);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h5);
++    sysctl_register_oid(&sysctl__debug_nvaccel_nvdc_caps);      sysctl_register_oid(&sysctl__debug_nvaccel_nvdc_mask);
+     sysctl_register_oid(&sysctl__debug_nvaccel_heads_published); sysctl_register_oid(&sysctl__debug_nvaccel_heads_registered);
+     sysctl_register_oid(&sysctl__debug_nvaccel_heads_piped);
+     gSysctlInstalled = true;
+@@ -2758,6 +3022,11 @@ static struct nmh_shadow *nvAccelHybridShadow(unsigned head, unsigned w, unsigne
+     gHyShadow[head].sh.w = w; gHyShadow[head].sh.h = h;
+     return &gHyShadow[head].sh;
+ }
++static void nvAccelHybridInvalidateAll(void)
++{
++    for (unsigned i = 0; i < kNvMaxFB; i++)
++        nmh_shadow_invalidate(&gHyShadow[i].sh);
++}
+ 
+ // import slots: the memory descriptor behind each slot is held (wired, retained) while the other GPU's table maps its pages
+ static IOMemoryDescriptor *gHyMd[kNvMaxFB][NMH_SLOTS];
+@@ -3061,6 +3330,12 @@ static void nvAccelGpuVaFree(IOAccelMemoryMap *map)
+ bool NVMemoryMap::commitIntoGPUPageTable()
+ {
+     if (fMapped) return true;
++    NVAccel *a = NVAccel::resolve(fAccel);
++    if (a && a->fLegacyNvda && !fHVirt) {
++        fMapped = true;
++        OSAddAtomic64(1, &gCntMapCommit);
++        return true;
++    }
+     NVVidMemory *vm = OSDynamicCast(NVVidMemory, fMem);
+     void *kapiMem = vm ? vm->fRmHandle : nullptr;
+     unsigned long long len = fVaLen ? fVaLen : getLength();
+@@ -3095,7 +3370,12 @@ bool NVMemoryMap::commitIntoGPUPageTable()
+ 
+ void NVMemoryMap::releaseFromGPUPageTable()
+ {
+-    if (!fMapped || !fHVirt) return;
++    if (!fMapped) return;
++    if (!fHVirt) {
++        fMapped = false;
++        OSAddAtomic64(1, &gCntMapRelease);
++        return;
++    }
+     struct NVRMRmHandles h;
+     if (!nvAccelRmHandles(fAccel, &h)) return;
+     struct NVRMGpuVaRequest g;

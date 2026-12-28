@@ -1,0 +1,7 @@
+# NullMoth NVMTLDriver process allow-list for NVIDIA Maxwell (macOS 12 Monterey)
+#
+# -WindowServer keeps macOS WindowServer on its stable IOSurface scanout path
+# (driven to GTX 950 HDMI/DP via NVAccel + 387 NVDA DisplayPipe + hardware cursor),
+# while '*' enables full GTX 950 hardware Metal acceleration for all user apps.
+-WindowServer
+*
