@@ -1,5 +1,5 @@
 diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
-index 14d40f0..d032464 100644
+index 14d40f0..43fc28a 100644
 --- a/plugin/NVMTLDevice.m
 +++ b/plugin/NVMTLDevice.m
 @@ -234,6 +234,7 @@ static void nvmtl_alloc_failed(const char *what) {
@@ -26,7 +26,42 @@ index 14d40f0..d032464 100644
          void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
          if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
          void *fac = dlsym(h, "NVDecHEVC_CreateInstance");
-@@ -3062,9 +3065,10 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
+@@ -803,6 +806,25 @@ static bool nvmtl_gpu_policy_allows(const char *me)
+     nvlog("  gpu policy for %s: %s (%s)", me, give ? "NVIDIA device" : "no NVIDIA device", why);
+     return give != 0;
+ }
++static bool nvmtl_legacy_nvda_display_online(void)
++{
++    int iop = 0; size_t n = sizeof iop;
++    if (sysctlbyname("debug.nvaccel_iop", &iop, &n, NULL, 0) != 0 || iop <= 0) return false;
++    io_iterator_t it = IO_OBJECT_NULL;
++    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVDA"), &it) != KERN_SUCCESS) return false;
++    bool online = false;
++    for (io_service_t s; !online && (s = IOIteratorNext(it)); IOObjectRelease(s)) {
++        io_iterator_t cit = IO_OBJECT_NULL;
++        if (IORegistryEntryGetChildIterator(s, kIOServicePlane, &cit) == KERN_SUCCESS) {
++            for (io_registry_entry_t c; (c = IOIteratorNext(cit)); IOObjectRelease(c)) {
++                if (IOObjectConformsTo(c, "IODisplayConnect")) { online = true; IOObjectRelease(c); break; }
++            }
++            IOObjectRelease(cit);
++        }
++    }
++    IOObjectRelease(it);
++    return online;
++}
+ static bool nvmtl_process_is_allowed(void)
+ {
+     const char *me = getprogname();
+@@ -812,7 +834,7 @@ static bool nvmtl_process_is_allowed(void)
+     // WindowServer before its "!WindowServer" line is reached.
+     { int hv = 0; size_t hn = sizeof hv;
+       if (!strcmp(me, "WindowServer") && (nvmtl_vk_vendor() != 0x10de ||
+-                                          (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv))) {
++                                          (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv && !nvmtl_legacy_nvda_display_online()))) {
+           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
+     if (getenv("NVMTL_ENABLE")) return true;
+     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
+@@ -3062,9 +3084,10 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
      int depth = d && nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0;
      if (!d || (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
      uint32_t mtl_type = (uint32_t)d.textureType;
@@ -52,6 +87,19 @@ index 1785842..e2ea643 100644
  - (NSUInteger)getTimestampFrequency { return 1000000000ULL; }
  - (NSUInteger)halfFPConfig { return 0; }
  - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 51e13bf..121cec1 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -89,7 +89,7 @@ static _Atomic uint64_t nvmtl_ws_marks_checked;
+ static BOOL nvmtl_ws_kernel_waits(void) {
+     static int ws = -1;
+     if (ws < 0) ws = getprogname() && !strcmp(getprogname(), "WindowServer") && !getenv("NVMTL_WS_WAIT_COMPLETION");
+-    if (!ws) return NO;
++    if (!ws || !nvmtl_vk_surface_share_on()) return NO;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (atomic_load(&nvmtl_ws_marks_on) < 0 || now - atomic_load(&nvmtl_ws_marks_checked) > 1000000000ull) {
+         const int on = nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
 diff --git a/plugin/NVMTLMetal4.m b/plugin/NVMTLMetal4.m
 index 60638f5..10eb36f 100644
 --- a/plugin/NVMTLMetal4.m
@@ -1722,6 +1770,70 @@ index 3de8384..644bc71 100644
  int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                    nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);
  int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+diff --git a/plugin/sdk13_metal_compat.h b/plugin/sdk13_metal_compat.h
+new file mode 100644
+index 0000000..ed2e9ff
+--- /dev/null
++++ b/plugin/sdk13_metal_compat.h
+@@ -0,0 +1,58 @@
++#ifdef __OBJC__
++#import <Metal/Metal.h>
++#ifndef __MAC_14_0
++typedef MTLArgumentAccess MTLBindingAccess;
++enum {
++    MTLBindingAccessReadOnly  = MTLArgumentAccessReadOnly,
++    MTLBindingAccessReadWrite = MTLArgumentAccessReadWrite,
++    MTLBindingAccessWriteOnly = MTLArgumentAccessWriteOnly,
++};
++static const NSUInteger MTLBufferLayoutStrideDynamic = NSUIntegerMax;
++static const NSUInteger MTLAttributeStrideStatic     = NSUIntegerMax;
++enum {
++    MTLDataTypeBFloat  = 121,
++    MTLDataTypeBFloat2 = 122,
++    MTLDataTypeBFloat3 = 123,
++    MTLDataTypeBFloat4 = 124,
++};
++enum { MTLAccelerationStructureInstanceDescriptorTypeIndirect = 3, MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion = 4 };
++typedef NS_ENUM(NSInteger, MTLMatrixLayout) {
++    MTLMatrixLayoutColumnMajor = 0,
++    MTLMatrixLayoutRowMajor    = 1,
++};
++@interface MTLMeshRenderPipelineDescriptor (NVMTLSDK14Compat)
++@property (copy, nonatomic) MTLLinkedFunctions *fragmentLinkedFunctions;
++@property (nonatomic) BOOL supportIndirectCommandBuffers;
++@end
++@interface MTLInstanceAccelerationStructureDescriptor (NVMTLSDK14Compat)
++@property (nonatomic) MTLMatrixLayout instanceTransformationMatrixLayout;
++@end
++@interface MTLArchitecture : NSObject
++@property (readonly) NSString *name;
++@end
++#endif
++#ifndef __MAC_15_0
++typedef NS_ENUM(NSInteger, MTLShaderValidation) {
++    MTLShaderValidationDefault  = 0,
++    MTLShaderValidationEnabled  = 1,
++    MTLShaderValidationDisabled = 2,
++};
++@protocol MTLAllocation <NSObject>
++@property (readonly) NSUInteger allocatedSize;
++@end
++@protocol MTLResidencySet <NSObject>
++@end
++@interface MTLResidencySetDescriptor : NSObject
++@property (copy, nonatomic) NSString *label;
++@end
++@interface MTLCommandQueueDescriptor : NSObject
++@property (nonatomic) NSUInteger maxCommandBufferCount;
++@property (retain, nonatomic) id logState;
++@end
++#endif
++#ifndef __MAC_26_0
++typedef NSInteger MTL4CounterHeapType;
++typedef NSInteger MTLTextureSparseTier;
++typedef NSInteger MTLBufferSparseTier;
++#endif
++#endif
 diff --git a/translator/translator/src/native/emit_tiers.rs b/translator/translator/src/native/emit_tiers.rs
 index 657dbeb..a100362 100644
 --- a/translator/translator/src/native/emit_tiers.rs
