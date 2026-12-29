@@ -1,7 +1,12 @@
 # NullMoth NVMTLDriver process allow-list for NVIDIA Maxwell (macOS 12 Monterey)
 #
-# -WindowServer keeps macOS WindowServer on its stable IOSurface scanout path
-# (driven to GTX 950 HDMI/DP via NVAccel + 387 NVDA DisplayPipe + hardware cursor),
-# while '*' enables full GTX 950 hardware Metal acceleration for all user apps.
--WindowServer
+# '*' enables full GTX 950 hardware Metal acceleration for WindowServer (desktop
+# compositing + AppleMetalOpenGLRenderer OpenGL 4.1) and all user applications
+# when a display is connected to the NVIDIA GPU via 387 NVDA DisplayPipe.
+# If the monitor is moved back to the motherboard iGPU (e.g. Intel HD 530),
+# NVAccel + NVMTLDriver automatically detect headless mode and let WindowServer
+# fall back to the iGPU while keeping the NVIDIA GPU available for compute/apps.
+#
+# Safe-mode escape hatch: add `-WindowServer` above `*` to force WindowServer
+# back onto the iGPU compositor while keeping GTX 950 Metal for user apps.
 *

@@ -150,9 +150,13 @@ cat <<'NEXT'
 1. If System Preferences > Security & Privacy > General shows a prompt that
    system software from NVIDIA / NullMoth was blocked, click "Allow" (允许).
 2. Ensure your OpenCore config.plist boot-args includes:
-     nvaccel=1
-   and does NOT have `nv_disable=1` (or SSDT/DeviceProperties disabling the NVIDIA PCIe slot).
-   (SIP must permit unsigned kexts, e.g. csr-active-config = 03080000 or 67000000.)
+     nvda_drv_vrl=1 nvrmlchan=2 gfxrst=4 agdpmod=pikera nvaccel=1 amfi=0x80 ipc_control_port_options=0
+   and does NOT have `nv_disable=1` or `-wegnoegpu` (or SSDT/DeviceProperties disabling the NVIDIA PCIe slot).
+   - `amfi=0x80 ipc_control_port_options=0` allows Apple platform processes (WindowServer,
+     Safari/WebKit, etc.) to load ad-hoc signed NVMTLDriver.bundle on macOS 12.
+   - SIP must permit unsigned kexts & AMFI boot-args (e.g. csr-active-config = 430A0000 / 0x0A43).
+   - Escape hatches: add `-nvaccelnogl` to boot-args or `-WindowServer` to
+     /Library/GPUBundles/nvmtl-allow.txt to fall back WindowServer to the iGPU.
 3. Reboot macOS 12.
 4. After reboot, verify Metal & Vulkan with:
      bash tests/run-tests.sh

@@ -100,6 +100,128 @@ index 51e13bf..121cec1 100644
      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
      if (atomic_load(&nvmtl_ws_marks_on) < 0 || now - atomic_load(&nvmtl_ws_marks_checked) > 1000000000ull) {
          const int on = nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
+diff --git a/plugin/NVMTLGL.m b/plugin/NVMTLGL.m
+index 041dbee..ac05ef8 100644
+--- a/plugin/NVMTLGL.m
++++ b/plugin/NVMTLGL.m
+@@ -6,8 +6,10 @@
+ 
+ #include <CommonCrypto/CommonDigest.h>
+ 
+-#define NVGL_LLVM   "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib"
+-#define NVGL_PLUGIN "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin32023.dylib"
++#define NVGL_LLVM       "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib"
++#define NVGL_PLUGIN     "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin32023.dylib"
++#define NVGL_LLVM_12    "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/31001/Libraries/libLLVM.dylib"
++#define NVGL_PLUGIN_12  "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin31001.dylib"
+ 
+ typedef void *(*nvgl_gen_fn)(void *, const void *, size_t, void *, size_t, void **, size_t *);
+ static struct {
+@@ -21,7 +23,15 @@ static char gGLRetKey, gGLReflV, gGLReflF;
+ static BOOL nvmtl_gl_ready(void) {
+     static dispatch_once_t once; static BOOL ready;
+     dispatch_once(&once, ^{
++        const char *ver = "32023";
+         void *llvm = dlopen(NVGL_LLVM, RTLD_NOW | RTLD_LOCAL), *plug = llvm ? dlopen(NVGL_PLUGIN, RTLD_NOW | RTLD_LOCAL) : NULL;
++        if (!llvm || !plug) {
++            if (plug) { dlclose(plug); plug = NULL; }
++            if (llvm) { dlclose(llvm); llvm = NULL; }
++            ver = "31001";
++            llvm = dlopen(NVGL_LLVM_12, RTLD_NOW | RTLD_LOCAL);
++            plug = llvm ? dlopen(NVGL_PLUGIN_12, RTLD_NOW | RTLD_LOCAL) : NULL;
++        }
+         if (!llvm || !plug) { const char *e = dlerror(); gGLWhy = [NSString stringWithFormat:@"GL lowering unavailable: %s", e ?: "dlopen failed"]; nvlog("GL: %s", gGLWhy.UTF8String); return; }
+         gGL.ctx_create = dlsym(llvm, "LLVMContextCreate");            gGL.ctx_dispose = dlsym(llvm, "LLVMContextDispose");
+         gGL.mod_dispose = dlsym(llvm, "LLVMDisposeModule");           gGL.write_bc = dlsym(llvm, "LLVMWriteBitcodeToMemoryBuffer");
+@@ -33,7 +43,7 @@ static BOOL nvmtl_gl_ready(void) {
+             || !gGL.buf_dispose || !init || !gGL.gen) { gGLWhy = @"GL lowering unavailable: a symbol is missing from libLLVM 32023 or libGLDPlugin32023"; nvlog("GL: %s", gGLWhy.UTF8String); return; }
+         init();
+         ready = YES;
+-        nvlog("GL: in-process lowering ready (libGLDPlugin32023 + GPUCompiler 32023 libLLVM)");
++        nvlog("GL: in-process lowering ready (libGLDPlugin%s + GPUCompiler %s libLLVM)", ver, ver);
+     });
+     return ready;
+ }
+@@ -69,17 +79,25 @@ static id<MTLFunction> nvmtl_gl_make_function(NSData *bc, NSString *name, NSStri
+     return mine;
+ }
+ 
++static SEL nvmtl_gl_bitcode_sel(id f) {
++    SEL bd = sel_registerName("bitcodeDataInternal");
++    if ([f respondsToSelector:bd]) return bd;
++    bd = sel_registerName("bitcodeData");
++    return [f respondsToSelector:bd] ? bd : NULL;
++}
++
+ BOOL nvmtl_gl_is_apple_gl_function(id f) {
+     if (!f || [f isKindOfClass:[NVMTLFunction class]]) return NO;
+-    SEL bt = sel_registerName("bitcodeType"), bd = sel_registerName("bitcodeDataInternal");
+-    if (![f respondsToSelector:bt] || ![f respondsToSelector:bd]) return NO;
++    SEL bt = sel_registerName("bitcodeType"), bd = nvmtl_gl_bitcode_sel(f);
++    if (![f respondsToSelector:bt] || !bd) return NO;
+     return ((unsigned char (*)(id, SEL))objc_msgSend)(f, bt) == 1;
+ }
+ 
+ id<MTLFunction> nvmtl_gl_function(id f, NSError **err) {
+     if (!nvmtl_gl_is_apple_gl_function(f)) return f;
+     if (getenv("NVMTL_NO_GL_BRIDGE")) return nvmtl_fail(err, @"GL: bridge OFF (NVMTL_NO_GL_BRIDGE) - Apple's GL function refused");
+-    NSData *ir = [NSData dataWithData:(NSData *)((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeDataInternal"))];
++    id rawIR = ((id (*)(id, SEL))objc_msgSend)(f, nvmtl_gl_bitcode_sel(f));
++    NSData *ir = rawIR ? [NSData dataWithData:(NSData *)rawIR] : nil;
+     id pdo = [f respondsToSelector:sel_registerName("pluginData")] ? ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("pluginData")) : nil;
+     NSData *pd = [pdo isKindOfClass:[NSData class]] ? pdo : nil;
+     NSUInteger ft = [(id<MTLFunction>)f functionType];
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 8f66020..d47f0f3 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -282,7 +282,8 @@ static void nvmtl_failed_air_store(NSString *function, const char *stage, const
+     if (!have && admit == NVMTL_FAILED_AIR_ADMIT) {
+         NSMutableData *out = [NSMutableData dataWithBytes:head length:strlen(head)];
+         [out appendData:body];
+-        if ([out writeToFile:path atomically:YES]) { files++; bytes += out.length; }
++        NSString *tmpPath = [path stringByAppendingFormat:@".%d.tmp", getpid()];
++        if ([out writeToFile:tmpPath atomically:NO] && rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) == 0) { files++; bytes += out.length; } else unlink(tmpPath.fileSystemRepresentation);
+     }
+     [lock unlock];
+     if (!have && admit != NVMTL_FAILED_AIR_ADMIT)
+@@ -335,7 +336,7 @@ static void nvmtl_cache_touch(NSString *path) {
+     const BOOL first = ![touched containsObject:p];
+     if (first) [touched addObject:p];
+     os_unfair_lock_unlock(&lock);
+-    if (first) nvmtl_cache_io(^{ utimes(p.fileSystemRepresentation, NULL); });
++    (void)first; /* skip utimes(SYS_utimes=138): com.apple.WebProcess.sb sends SIGKILL on syscall-unix 138 */
+ }
+ // One line after the first 500 function-constant lookups and every 2000 after: a boot log then shows whether the
+ // process (WindowServer above all) is translating or reading. Disk hits are the hits the memo did not serve.
+@@ -944,7 +945,12 @@ static NSString *nvmtl_air_to_text(NSData *air) {
+     NSString *memoryIR = nvmtl_air_in_memory(air);
+     if (memoryIR.length) {
+         NSString *text = [memoryIR copy], *file = [cache copy];
+-        nvmtl_cache_io(^{ if ([text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++; });
++        nvmtl_cache_io(^{
++            static _Atomic unsigned seq;
++            NSString *tmpf = [file stringByAppendingFormat:@".%d.%u.tmp", getpid(), atomic_fetch_add(&seq, 1)];
++            if ([text writeToFile:tmpf atomically:NO encoding:NSUTF8StringEncoding error:nil] && rename(tmpf.fileSystemRepresentation, file.fileSystemRepresentation) == 0) gAirStored++;
++            else unlink(tmpf.fileSystemRepresentation);
++        });
+         return nvmtl_air_text_made(memoryIR);
+     }
+ 
+@@ -966,7 +972,12 @@ static NSString *nvmtl_air_to_text(NSData *air) {
+         [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir()
+                                   withIntermediateDirectories:YES attributes:nil error:&mkerr];
+         NSString *text = [ll copy], *file = [cache copy];
+-        nvmtl_cache_io(^{ if ([text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++; });
++        nvmtl_cache_io(^{
++            static _Atomic unsigned seq;
++            NSString *tmpf = [file stringByAppendingFormat:@".%d.%u.tmp", getpid(), atomic_fetch_add(&seq, 1)];
++            if ([text writeToFile:tmpf atomically:NO encoding:NSUTF8StringEncoding error:nil] && rename(tmpf.fileSystemRepresentation, file.fileSystemRepresentation) == 0) gAirStored++;
++            else unlink(tmpf.fileSystemRepresentation);
++        });
+     }
+     return nvmtl_air_text_made(ll);
+ }
 diff --git a/plugin/NVMTLMetal4.m b/plugin/NVMTLMetal4.m
 index 60638f5..10eb36f 100644
 --- a/plugin/NVMTLMetal4.m
@@ -1580,10 +1702,36 @@ index 63cf46c..2140dcb 100644
          nvlog("heap newTextureWithDescriptor: %lux%lu offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off); return nil; }
      t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage == 1; t->_rbSwap = rbSwapPl; t->_heap = self; t->_heapOffset = off;
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index e783b4f..c076378 100644
+index e783b4f..bec45d0 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
-@@ -11472,21 +11472,52 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
+@@ -2833,13 +2833,23 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
+    debug.nvaccel_headless) hands frames to that GPU's WindowServer, which reads an IOSurface from system memory and
+    cannot page our VRAM copy off. Apple's two-GPU Macs copy the discrete GPU's frames the same way. So on such a GPU,
+    IOSurface textures are private per process and copied out after every GPU write. */
++static int nvmtl_legacy_nvda_sysmem(void)
++{
++    int heads = 0; size_t n2 = sizeof heads;
++    /* Legacy 387 NVDA DisplayPipe publishes 0 NVRMFB heads; strict sandboxes (e.g. WebKit.WebContent)
++       deny sysctl-read on debug.*. In both cases, stay on SysMem IOSurface copy-out. */
++    return sysctlbyname("debug.nvaccel_heads_published", &heads, &n2, NULL, 0) != 0 || heads <= 0;
++}
+ static int nvmtl_gpu_headless(void)
+ {
+     static int h = -1;
+     /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
+     if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
+-    if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
+-                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory"); }
++    if (h < 0) {
++        int v = 0; size_t n = sizeof v;
++        h = (sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v) || nvmtl_legacy_nvda_sysmem();
++        if (h) nvlog("IOSurfaces are copied out to system memory (headless or legacy 387 NVDA DisplayPipe)");
++    }
+     return h;
+ }
+ int nvmtl_vk_surface_share_on(void)
+@@ -11472,21 +11482,52 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
  
      return 0;
  }
@@ -1643,7 +1791,7 @@ index e783b4f..c076378 100644
          NVMTL_DEPTH_USAGE, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
      VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed depth)");
      out->usage = (uint32_t)ici.usage;
-@@ -11494,11 +11525,25 @@ static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h,
+@@ -11494,11 +11535,25 @@ static int nvmtl_vk_depth_create_ex_placed_lifetime_body(uint32_t w, uint32_t h,
      if (placed_ok(&mr, heap, offset, "placed depth image")) { pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
      VKCK(pvkBindImageMemory(g_dev, out->img, (VkDeviceMemory)heap->mem, offset), "vkBindImageMemory(placed depth)");
      out->mem = heap->mem; out->placed = 1; out->alloc = 0; out->hz_off = offset; out->hz_len = mr.size;
@@ -1671,7 +1819,7 @@ index e783b4f..c076378 100644
  int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
  {
      if (nvmtl_vk_init()) return -1;
-@@ -11509,17 +11554,20 @@ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
+@@ -11509,17 +11564,20 @@ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
      *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
      return 0;
  }
@@ -1698,7 +1846,7 @@ index e783b4f..c076378 100644
          depth_attachment ? NVMTL_DEPTH_USAGE
                           : ((compressed ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                              VK_IMAGE_USAGE_SAMPLED_BIT | ((storage || viewStorage) ? VK_IMAGE_USAGE_STORAGE_BIT : 0)),
-@@ -11527,9 +11575,9 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
+@@ -11527,9 +11585,9 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
      VkImage im = VK_NULL_HANDLE;
      if (!depth_attachment) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
      if (viewStorage) ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -1710,7 +1858,7 @@ index e783b4f..c076378 100644
          && nvmtl_vk_3d_slice_ok(ici.format, ici.usage))
          ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
      VKCK(nvmtl_typed_CreateImage(g_dev, &ici, NULL, &im), "vkCreateImage(size query)");
-@@ -11540,7 +11588,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
+@@ -11540,7 +11598,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
  
  typedef struct {
      VkDevice dev;
@@ -1719,7 +1867,7 @@ index e783b4f..c076378 100644
      size_t size, align;
      int valid;
  } nvmtl_sizequery_entry;
-@@ -11548,10 +11596,11 @@ static nvmtl_sizequery_entry nvmtl_sizequeries[256];
+@@ -11548,10 +11606,11 @@ static nvmtl_sizequery_entry nvmtl_sizequeries[256];
  static unsigned nvmtl_sizequery_next;
  static pthread_mutex_t nvmtl_sizequery_lock = PTHREAD_MUTEX_INITIALIZER;
  static _Atomic unsigned long g_sq_hit, g_sq_miss;
@@ -1733,7 +1881,7 @@ index e783b4f..c076378 100644
                              (uint32_t)depth_attachment, (uint32_t)storage};
      const char *disable = getenv("NVMTL_NO_SIZEQUERY_CACHE");
      const int enabled = !(disable && disable[0] && disable[0] != '0');
-@@ -11570,7 +11619,7 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
+@@ -11570,7 +11629,7 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
          pthread_mutex_unlock(&nvmtl_sizequery_lock);
      }
      const int rc = nvmtl_vk_image_size_align_uncached(w, h, vkfmt, mips, mtl_type,
@@ -1742,7 +1890,7 @@ index e783b4f..c076378 100644
      unsigned long mn = ++g_sq_miss;
      if (!(mn & (mn - 1))) nvlog("sizequery: %s %ux%u fmt %u rc %d [%lu hit, %lu miss]", enabled ? "miss" : "OFF", w, h, vkfmt, rc, (unsigned long)g_sq_hit, mn);
      if (!rc && enabled) {
-@@ -11582,6 +11631,10 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
+@@ -11582,6 +11641,10 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
      }
      return rc;
  }
@@ -1834,6 +1982,68 @@ index 0000000..ed2e9ff
 +typedef NSInteger MTLBufferSparseTier;
 +#endif
 +#endif
+diff --git a/translator/translator/src/meta/globals.rs b/translator/translator/src/meta/globals.rs
+index 630cd01..6255b10 100644
+--- a/translator/translator/src/meta/globals.rs
++++ b/translator/translator/src/meta/globals.rs
+@@ -114,9 +114,11 @@ pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, St
+         .lines()
+         .filter_map(|raw| {
+             let line = raw.split(';').next().unwrap_or(raw).trim();
+-            (line.starts_with('@') && line.contains("air.fc_initializer"))
+-                .then(|| line.split_once(" = ").map(|(name, _)| name.to_string()))
++            line.starts_with('@')
++                .then(|| line.split_once(" = "))
+                 .flatten()
++                .filter(|(name, rest)| is_fc_initializer_decl(name, rest))
++                .map(|(name, _)| name.to_string())
+         })
+         .collect::<HashSet<_>>();
+     let initializer_globals = derived_globals.clone();
+@@ -252,7 +254,7 @@ fn parse_static_global_initializers(ll: &str) -> HashMap<String, StaticValue> {
+         let Some((name, rest)) = line.split_once(" = ") else {
+             continue;
+         };
+-        let Some(value) = integer_initializer(rest) else {
++        let Some(value) = integer_initializer(rest, is_fc_initializer_decl(name, rest)) else {
+             continue;
+         };
+         globals.insert(name.trim().to_string(), value);
+@@ -260,7 +262,13 @@ fn parse_static_global_initializers(ll: &str) -> HashMap<String, StaticValue> {
+     globals
+ }
+ 
+-fn integer_initializer(rest: &str) -> Option<StaticValue> {
++fn is_fc_initializer_decl(name: &str, rest: &str) -> bool {
++    rest.contains("air.fc_initializer")
++        || (rest.contains("externally_initialized")
++            && crate::fc_specialize::fc_init_index(name).is_some())
++}
++
++fn integer_initializer(rest: &str, is_fc_init: bool) -> Option<StaticValue> {
+     let typed_init = rest
+         .split_once(" global ")
+         .map(|(_, init)| init)
+@@ -281,9 +289,7 @@ fn integer_initializer(rest: &str) -> Option<StaticValue> {
+             vector.split(',').next().unwrap_or(vector).trim()
+         };
+         if vector == "undef" || vector == "zeroinitializer" {
+-            return rest
+-                .contains("air.fc_initializer")
+-                .then(|| StaticValue::Vector(vec![0; lanes]));
++            return is_fc_init.then(|| StaticValue::Vector(vec![0; lanes]));
+         }
+         let values = vector.strip_prefix('<')?.strip_suffix('>')?;
+         let mask = if width == 32 {
+@@ -316,7 +322,7 @@ fn integer_initializer(rest: &str) -> Option<StaticValue> {
+     }
+     let (_, mask) = integer_result_width_and_mask(ty)?;
+     let value = tokens.next()?.trim_end_matches(',');
+-    if value == "undef" && rest.contains("air.fc_initializer") {
++    if value == "undef" && is_fc_init {
+         return Some(StaticValue::Int(0));
+     }
+     value
 diff --git a/translator/translator/src/native/emit_tiers.rs b/translator/translator/src/native/emit_tiers.rs
 index 657dbeb..a100362 100644
 --- a/translator/translator/src/native/emit_tiers.rs
@@ -1888,3 +2098,475 @@ index 657dbeb..a100362 100644
  }
  
  pub fn emit_vulkan_spirv_all_buffers_raw_relooper_feed(san_ll: &str) -> Result<Vec<u8>, String> {
+diff --git a/translator/translator/src/native/emitter/types.rs b/translator/translator/src/native/emitter/types.rs
+index a0ac00b..7b4fb91 100644
+--- a/translator/translator/src/native/emitter/types.rs
++++ b/translator/translator/src/native/emitter/types.rs
+@@ -541,6 +541,7 @@ impl Emitter {
+             },
+             LlValue::Float32Bits(bits) => match self.resolve_type(ty)? {
+                 LlType::Float => self.const_float32_bits(*bits),
++                LlType::Half => self.const_float16_bits(f32_to_f16_bits(f32::from_bits(*bits))),
+                 other => Err(format!(
+                     "native emitter: float32 bit literal f0x{bits:08x} used as non-float type {other:?}"
+                 )),
+diff --git a/translator/translator/src/native/sampler_table.rs b/translator/translator/src/native/sampler_table.rs
+index 06a557e..903b402 100644
+--- a/translator/translator/src/native/sampler_table.rs
++++ b/translator/translator/src/native/sampler_table.rs
+@@ -24,12 +24,28 @@ struct Table {
+     elements: Vec<String>,
+ }
+ 
++struct ScalarSampler {
++    name: String,
++    state: String,
++}
++
+ pub(crate) fn lower_global_sampler_tables(san_ll: &str) -> Cow<'_, str> {
+-    if !san_ll.contains(SAMPLER_TYPE) || !san_ll.contains("x %\"struct.metal::sampler\"]") {
++    let has_array = san_ll.contains("x %\"struct.metal::sampler\"]");
++    let has_scalar = san_ll.contains(" constant %\"struct.metal::sampler\" {");
++    if !san_ll.contains(SAMPLER_TYPE) || (!has_array && !has_scalar) {
+         return Cow::Borrowed(san_ll);
+     }
+-    let tables: Vec<Table> = san_ll.lines().filter_map(parse_table).collect();
+-    if tables.is_empty() {
++    let tables: Vec<Table> = if has_array {
++        san_ll.lines().filter_map(parse_table).collect()
++    } else {
++        Vec::new()
++    };
++    let scalars: Vec<ScalarSampler> = if has_scalar {
++        san_ll.lines().filter_map(parse_scalar).collect()
++    } else {
++        Vec::new()
++    };
++    if tables.is_empty() && scalars.is_empty() {
+         return Cow::Borrowed(san_ll);
+     }
+     let mut text = san_ll.to_string();
+@@ -40,6 +56,12 @@ pub(crate) fn lower_global_sampler_tables(san_ll: &str) -> Cow<'_, str> {
+             changed = true;
+         }
+     }
++    for scalar in &scalars {
++        if let Some(lowered) = lower_one_scalar(&text, scalar) {
++            text = lowered;
++            changed = true;
++        }
++    }
+     if changed {
+         Cow::Owned(text)
+     } else {
+@@ -228,3 +250,358 @@ fn parse_element_address(line: &str, global: &str, type_array: &str) -> Option<(
+     }
+     Some((result.trim().to_string(), index.to_string()))
+ }
++
++/// `@name = ... constant %"struct.metal::sampler" { ptr addrspace(2) @g }...`
++fn parse_scalar(line: &str) -> Option<ScalarSampler> {
++    let name = line.strip_prefix('@')?.split_once(" = ")?.0;
++    let (_, body) = line.split_once(&format!(" constant {SAMPLER_TYPE} {{"))?;
++    let at = body.find("ptr addrspace(2) @")?;
++    let after = &body[at + "ptr addrspace(2) ".len()..];
++    let end = after.find([' ', '}', ',']).unwrap_or(after.len());
++    let state = &after[..end];
++    if state.len() <= 1 || !state.starts_with('@') {
++        return None;
++    }
++    Some(ScalarSampler {
++        name: name.to_string(),
++        state: state.to_string(),
++    })
++}
++
++fn parse_ptr_operand(s: &str) -> Option<(&str, &str)> {
++    let s = s.trim();
++    if let Some(rest) = s.strip_prefix("ptr addrspace(") {
++        let close = rest.find(") ")?;
++        let ptr_ty = &s[..="ptr addrspace(".len() + close];
++        let val = rest[close + 2..].trim();
++        Some((ptr_ty, val))
++    } else if let Some(val) = s.strip_prefix("ptr ") {
++        Some(("ptr", val.trim()))
++    } else {
++        None
++    }
++}
++
++/// Parse `%r = getelementptr [inbounds] %"struct.metal::sampler", <ptr_ty> <base>, i64|i32 0, i32 0`
++fn parse_scalar_gep(line: &str) -> Option<(String, String, String)> {
++    let (result, rest) = line.split_once(" = getelementptr ")?;
++    let rest = rest.strip_prefix("inbounds ").unwrap_or(rest);
++    let pieces: Vec<&str> = rest.split(", ").map(str::trim).collect();
++    if pieces.first() != Some(&SAMPLER_TYPE) {
++        return None;
++    }
++    let (ptr_ty, base) = parse_ptr_operand(pieces.get(1)?)?;
++    match pieces.get(2..)? {
++        [z0, z1] if (*z0 == "i64 0" || *z0 == "i32 0") && (*z1 == "i32 0" || *z1 == "i64 0") => {
++            Some((result.trim().to_string(), ptr_ty.to_string(), base.to_string()))
++        }
++        _ => None,
++    }
++}
++
++/// Parse `%r = select i1 <cond>, <ptr_ty> <t_val>, <ptr_ty> <f_val>`
++fn parse_ptr_select(line: &str) -> Option<(String, String, String, String, String)> {
++    let (result, rest) = line.split_once(" = select i1 ")?;
++    let pieces: Vec<&str> = rest.split(", ").map(str::trim).collect();
++    if pieces.len() < 3 {
++        return None;
++    }
++    let cond = pieces[0];
++    let (t_ty, t_val) = parse_ptr_operand(pieces[1])?;
++    let (f_ty, f_val) = parse_ptr_operand(pieces[2])?;
++    if t_ty != f_ty {
++        return None;
++    }
++    Some((
++        result.trim().to_string(),
++        cond.to_string(),
++        t_ty.to_string(),
++        t_val.to_string(),
++        f_val.to_string(),
++    ))
++}
++
++/// Parse `%r = bitcast <ptr_ty> <src> to <dst_ty>` or `addrspacecast`
++fn parse_ptr_cast(line: &str) -> Option<(String, String)> {
++    let (result, rest) = line
++        .split_once(" = bitcast ")
++        .or_else(|| line.split_once(" = addrspacecast "))?;
++    let (lhs, _rhs) = rest.split_once(" to ")?;
++    let (_, src) = parse_ptr_operand(lhs)?;
++    Some((result.trim().to_string(), src.to_string()))
++}
++
++/// Parse `%r = load ptr addrspace(2), <ptr_ty> <addr>[, ...]`
++fn parse_sampler_ptr_load(line: &str) -> Option<(String, String, String)> {
++    let (result, rest) = line.split_once(" = load ptr addrspace(2), ")?;
++    let first = rest.split(',').next()?.trim();
++    let (ptr_ty, addr) = parse_ptr_operand(first)?;
++    let addr = addr.split_whitespace().next()?;
++    Some((result.trim().to_string(), ptr_ty.to_string(), addr.to_string()))
++}
++
++struct SelectInfo {
++    result: String,
++    cond: String,
++    other: String,
++    global_on_true: bool,
++}
++
++fn lower_one_scalar(text: &str, scalar: &ScalarSampler) -> Option<String> {
++    let global = format!("@{}", scalar.name);
++    let mut out_all: Vec<String> = Vec::new();
++    let mut in_func = false;
++    let mut func_lines: Vec<String> = Vec::new();
++
++    for line in text.lines() {
++        let t = line.trim();
++        if !in_func {
++            if t.starts_with(&format!("{global} = ")) {
++                continue;
++            }
++            if t.starts_with("define ") && t.ends_with('{') {
++                in_func = true;
++                func_lines.clear();
++                func_lines.push(line.to_string());
++                continue;
++            }
++            out_all.push(line.to_string());
++        } else {
++            func_lines.push(line.to_string());
++            if t == "}" {
++                in_func = false;
++                let lowered_fn = lower_scalar_in_func(&func_lines, &global, &scalar.state)?;
++                out_all.extend(lowered_fn);
++            }
++        }
++    }
++    if in_func {
++        let lowered_fn = lower_scalar_in_func(&func_lines, &global, &scalar.state)?;
++        out_all.extend(lowered_fn);
++    }
++
++    let mut joined = out_all.join("\n");
++    joined.push('\n');
++    if count_token(&joined, &global) > 0 {
++        return None;
++    }
++    Some(joined)
++}
++
++fn parse_sampler_alloca(line: &str) -> Option<String> {
++    let (result, rest) = line.split_once(" = alloca ")?;
++    let ty = rest.split(',').next()?.trim();
++    if ty == "ptr addrspace(2)" || ty == SAMPLER_TYPE {
++        Some(result.trim().to_string())
++    } else {
++        None
++    }
++}
++
++fn parse_sampler_alloca_store(line: &str) -> Option<(String, String)> {
++    let rest = line.strip_prefix("store ptr addrspace(2) ")?;
++    let (val, rest) = rest.split_once(", ptr ")?;
++    let dst = rest.split([',', ' ']).next()?.trim();
++    Some((dst.to_string(), val.trim().to_string()))
++}
++
++fn lower_scalar_in_func(func_lines: &[String], global: &str, state: &str) -> Option<Vec<String>> {
++    if !func_lines.iter().any(|l| count_token(l, global) > 0) {
++        return Some(func_lines.to_vec());
++    }
++    // Collect single-store sampler allocas and no-op ptr bitcasts so `select (cond, @unused_sampler, bitcast %alloca)`
++    // forwards straight to the stored sampler parameter (e.g. Core Animation fixed_frag_*).
++    let mut allocas: Vec<String> = Vec::new();
++    let mut cast_src: Vec<(String, String)> = Vec::new();
++    let mut store_counts: Vec<(String, usize, Option<String>)> = Vec::new();
++    for line in func_lines {
++        let t = line.trim();
++        if let Some(a) = parse_sampler_alloca(t) {
++            allocas.push(a.clone());
++            store_counts.push((a, 0, None));
++        } else if let Some((dst, val)) = parse_sampler_alloca_store(t) {
++            if let Some(entry) = store_counts.iter_mut().find(|(a, _, _)| a == &dst) {
++                entry.1 += 1;
++                entry.2 = Some(val);
++            }
++        } else if let Some((dst, src)) = parse_ptr_cast(t) {
++            cast_src.push((dst, src));
++        }
++    }
++    let resolve_alloca_val = |ptr_name: &str| -> Option<(String, String)> {
++        let mut cur = ptr_name;
++        for _ in 0..4 {
++            if let Some((_, s)) = cast_src.iter().find(|(d, _)| d == cur) {
++                cur = s.as_str();
++            } else {
++                break;
++            }
++        }
++        store_counts
++            .iter()
++            .find(|(a, cnt, val)| a == cur && *cnt == 1 && val.is_some())
++            .and_then(|(a, _, val)| Some((a.clone(), val.clone()?)))
++    };
++
++    let mut aliases: Vec<String> = vec![global.to_string()];
++    let mut selects: Vec<SelectInfo> = Vec::new();
++    let mut sel_geps: Vec<(String, String)> = Vec::new();
++    let mut renames: Vec<(String, String)> = Vec::new();
++    let mut forwarded_allocas: Vec<String> = Vec::new();
++    let mut forwarded_casts: Vec<String> = Vec::new();
++    let mut out: Vec<String> = Vec::with_capacity(func_lines.len());
++
++    for line in func_lines {
++        let t = line.trim();
++        if let Some((result, src)) = parse_ptr_cast(t) {
++            if aliases.iter().any(|a| a == &src) {
++                aliases.push(result);
++                continue;
++            }
++        }
++        if let Some((result, cond, _ptr_ty, t_val, f_val)) = parse_ptr_select(t) {
++            let t_is_g = aliases.iter().any(|a| a == &t_val);
++            let f_is_g = aliases.iter().any(|a| a == &f_val);
++            if t_is_g && f_is_g {
++                aliases.push(result);
++                continue;
++            } else if t_is_g || f_is_g {
++                let other = if t_is_g { f_val } else { t_val };
++                selects.push(SelectInfo {
++                    result,
++                    cond,
++                    other,
++                    global_on_true: t_is_g,
++                });
++                continue;
++            }
++        }
++        if let Some((result, _ptr_ty, base)) = parse_scalar_gep(t) {
++            if aliases.iter().any(|a| a == &base) {
++                aliases.push(result);
++                continue;
++            }
++            if selects.iter().any(|s| s.result == base) {
++                sel_geps.push((result, base));
++                continue;
++            }
++        }
++        if let Some((result, load_ptr_ty, addr)) = parse_sampler_ptr_load(t) {
++            if aliases.iter().any(|a| a == &addr) {
++                renames.push((result, state.to_string()));
++                continue;
++            }
++            let sel_name = sel_geps
++                .iter()
++                .find(|(g, _)| g == &addr)
++                .map(|(_, s)| s.as_str())
++                .or_else(|| selects.iter().find(|s| s.result == addr).map(|s| s.result.as_str()));
++            if let Some(sel_name) = sel_name {
++                let sel = selects.iter().find(|s| s.result == sel_name)?;
++                let indent = &line[..line.len() - line.trim_start().len()];
++                if let Some((alloca_name, stored_val)) = resolve_alloca_val(&sel.other) {
++                    let (t_arm, f_arm) = if sel.global_on_true {
++                        (state, stored_val.as_str())
++                    } else {
++                        (stored_val.as_str(), state)
++                    };
++                    if sel.cond == "true" {
++                        renames.push((result, t_arm.to_string()));
++                    } else if sel.cond == "false" {
++                        renames.push((result, f_arm.to_string()));
++                    } else {
++                        out.push(format!(
++                            "{indent}{result} = select i1 {}, ptr addrspace(2) {t_arm}, ptr addrspace(2) {f_arm}",
++                            sel.cond
++                        ));
++                    }
++                    if !forwarded_allocas.contains(&alloca_name) {
++                        forwarded_allocas.push(alloca_name);
++                    }
++                    if sel.other != stored_val && cast_src.iter().any(|(d, _)| d == &sel.other) {
++                        if !forwarded_casts.contains(&sel.other) {
++                            forwarded_casts.push(sel.other.clone());
++                        }
++                    }
++                    continue;
++                }
++                let base = result.trim_start_matches('%');
++                let other_tmp = format!("%nvmtl_s_{base}_other");
++                let other = &sel.other;
++                out.push(format!(
++                    "{indent}{other_tmp} = load ptr addrspace(2), {load_ptr_ty} {other}, align 8"
++                ));
++                let (t_arm, f_arm) = if sel.global_on_true {
++                    (state, other_tmp.as_str())
++                } else {
++                    (other_tmp.as_str(), state)
++                };
++                out.push(format!(
++                    "{indent}{result} = select i1 {}, ptr addrspace(2) {t_arm}, ptr addrspace(2) {f_arm}",
++                    sel.cond
++                ));
++                continue;
++            }
++        }
++        out.push(line.clone());
++    }
++
++    if !renames.is_empty() {
++        for line in &mut out {
++            for (from, to) in &renames {
++                *line = replace_token(line, from, to);
++            }
++        }
++    }
++
++    // Prune forwarded casts & single-store sampler allocas if they have no remaining uses.
++    for cast_name in &forwarded_casts {
++        let non_def_uses: usize = out
++            .iter()
++            .filter(|l| !l.trim().starts_with(&format!("{cast_name} = ")))
++            .map(|l| count_token(l, cast_name))
++            .sum();
++        if non_def_uses == 0 {
++            out.retain(|l| !l.trim().starts_with(&format!("{cast_name} = ")));
++        }
++    }
++    for alloca_name in &forwarded_allocas {
++        let other_uses: usize = out
++            .iter()
++            .filter(|l| {
++                let t = l.trim();
++                !t.starts_with(&format!("{alloca_name} = "))
++                    && parse_sampler_alloca_store(t).is_none_or(|(d, _)| d != *alloca_name)
++            })
++            .map(|l| count_token(l, alloca_name))
++            .sum();
++        if other_uses == 0 {
++            out.retain(|l| {
++                let t = l.trim();
++                !t.starts_with(&format!("{alloca_name} = "))
++                    && parse_sampler_alloca_store(t).is_none_or(|(d, _)| d != *alloca_name)
++            });
++        }
++    }
++
++    let body_joined = out.join("\n");
++    if count_token(&body_joined, global) > 0 {
++        return None;
++    }
++    for alias in aliases.iter().skip(1) {
++        if count_token(&body_joined, alias) > 0 {
++            return None;
++        }
++    }
++    for sel in &selects {
++        if count_token(&body_joined, &sel.result) > 0 {
++            return None;
++        }
++    }
++    for (gep, _) in &sel_geps {
++        if count_token(&body_joined, gep) > 0 {
++            return None;
++        }
++    }
++    Some(out)
++}
+diff --git a/translator/translator/tests/global_sampler_table.rs b/translator/translator/tests/global_sampler_table.rs
+index 8e1f7a5..5b76fcb 100644
+--- a/translator/translator/tests/global_sampler_table.rs
++++ b/translator/translator/tests/global_sampler_table.rs
+@@ -48,3 +48,47 @@ fn a_table_of_static_samplers_indexed_at_run_time_samples_once_per_element_and_p
+     assert!(asm.contains("OpSelect"), "the element is picked by the index:\n{asm}");
+     assert_eq!(sampler_bindings_used(&asm), vec![160, 161], "{asm}");
+ }
++
++#[test]
++fn scalar_global_sampler_select_with_alloca_and_half_qnan_translates() {
++    let ll = r#"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-macosx12.0.0"
++
++%"struct.metal::sampler" = type { ptr addrspace(2) }
++@__air_sampler_state = internal addrspace(2) constant i64 -9188470239253757879, align 8
++@_ZL14unused_sampler = internal unnamed_addr constant %"struct.metal::sampler" { ptr addrspace(2) @__air_sampler_state }, align 8
++
++define <4 x float> @frag_main(ptr addrspace(1) %tex, ptr addrspace(2) %samp_in, <2 x float> %uv) {
++entry:
++  %slot = alloca ptr addrspace(2), align 8
++  store ptr addrspace(2) %samp_in, ptr %slot, align 8
++  %bc = bitcast ptr %slot to ptr
++  %sel = select i1 false, ptr @_ZL14unused_sampler, ptr %bc
++  %gep = getelementptr inbounds %"struct.metal::sampler", ptr %sel, i64 0, i32 0
++  %s = load ptr addrspace(2), ptr %gep, align 8
++  %res = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
++  %col = extractvalue { <4 x float>, i8 } %res, 0
++  %h = select i1 true, <4 x half> splat (half +qnan), <4 x half> zeroinitializer
++  %hf = fpext <4 x half> %h to <4 x float>
++  %out = select i1 true, <4 x float> %col, <4 x float> %hf
++  ret <4 x float> %out
++}
++
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++
++!air.fragment = !{!0}
++!air.sampler_states = !{!5}
++!0 = !{ptr @frag_main, !1, !2}
++!1 = !{!3}
++!2 = !{!4, !6, !7}
++!3 = !{i32 0, !"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.texture_2d", !"air.arg_type_name", !"texture2d<float, access::sample>"}
++!5 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
++!6 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
++!7 = !{i32 2, !"air.fragment_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float2"}
++"#;
++    let spv = translate_sanitized_native(ll, Stage::Fragment, &tmp()).expect("scalar sampler + half qnan must translate");
++    let asm = disassemble(&spv).expect("disassemble");
++    assert!(asm.contains("OpImageSampleImplicitLod"), "{asm}");
++}
