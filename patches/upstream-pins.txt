@@ -40,5 +40,5 @@ WD387_PKG_SIZE=63950155
 # Patch SHA-256 checksums
 # 40b0ef4003bbfff6c8fbbc2c050210db293bbcf5a8f8477cd2d2895e28ec5542  nvrmlegacy-maxwell.patch
 # ff723e03138def2ff26e14ed25138fc7df18edcc547632238589d5b27ac5a00c  nvaccel-macos12.patch
-# 16ae0eb2cc41d3432d0b91bfee1c8b180f817a84e3823af54697d1a0353171f7  nvmtl-macos12.patch
+# faf3be616756ee1aff289a91d58c923e768418aa759a8fa7e72cd162851042ef  nvmtl-macos12.patch
 # 276238a2911d42962b49c9a36349018dea217737b660af61e5a6f14096e4beec  nvk-maxwell.patch
